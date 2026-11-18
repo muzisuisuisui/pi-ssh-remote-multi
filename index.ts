@@ -1,12 +1,12 @@
 /**
  * Pi SSH Remote extension.
  *
- * Provides persistent SSH workspaces for Pi by routing file and shell tools to
- * a verified remote host. It manages endpoint configuration, protected
- * credentials, remote working directories, reconnection, and TCP forwarding.
+ * Provides a multi-server SSH connection pool for Pi with dedicated
+ * `ssh_remote_*` tools, protected credentials, per-endpoint working directories,
+ * reconnection, and TCP forwarding. Built-in tools always stay local.
  */
 
-import { Client, createAgent, type ClientChannel, type ConnectConfig, type SFTPWrapper, type Stats } from "ssh2";
+import { type Client, type ClientChannel, type SFTPWrapper, type Stats } from "ssh2";
 import { spawn } from "node:child_process";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import {
@@ -39,7 +39,6 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
-  createBashTool,
   createEditTool,
   createReadTool,
   createWriteTool,
@@ -47,20 +46,17 @@ import {
   getAgentDir,
   keyHint,
   truncateTail,
-  type BashOperations,
   type EditOperations,
   type ReadOperations,
   type WriteOperations,
 } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, Key, Text, matchesKey, truncateToWidth, type Component, type Focusable } from "@earendil-works/pi-tui";
+import { quote, shellWords } from "./src/shell.ts";
+import { cacheId, parseSshCommand, type ParsedSsh } from "./src/ssh/config.ts";
+import { jumpSocket, probeFingerprint, probeSshAgent, connect } from "./src/ssh/connection.ts";
+import { authenticateHop, CancelledAuthError, clearKeyPassphrases, isAuthenticationFailure, type HopPasswordStore } from "./src/ssh/auth.ts";
 
-interface ParsedSsh {
-  host: string;
-  port: number;
-  username: string;
-  label: string;
-  command: string;
-}
+export { probeFingerprint, probeSshAgent, connect };
 
 interface RemoteState extends ParsedSsh {
   client: Client;
@@ -70,7 +66,8 @@ interface RemoteState extends ParsedSsh {
 
 interface CredentialCache {
   passwords: Map<string, string>;
-  resume?: { command: string; cwd: string };
+  keyPassphrases: Map<string, string>;
+  resumeCommands?: string[];
 }
 
 export interface SecretCodec {
@@ -105,7 +102,6 @@ interface RemoteEndpointConfig {
 }
 
 interface RemoteConfig {
-  activeEndpoint?: string;
   endpoints?: Record<string, RemoteEndpointConfig>;
   displayLines?: number;
   /** Default remote exec timeout in seconds when a tool call does not specify one. */
@@ -131,13 +127,12 @@ const FALLBACK_REMOTE_CWD = "~";
 const ESTABLISH_HANDSHAKE_TIMEOUT_SECONDS = 20;
 const DEFAULT_DISPLAY_LINES = 5;
 const DEFAULT_REMOTE_TIMEOUT_SECONDS = 600; // 10 min safety net; override per call or per config
-const SSH_AGENT_PROBE_TIMEOUT_MS = 2000;
 const MAX_REMOTE_TIMEOUT_SECONDS = 2_147_483_647 / 1000;
 const ENDPOINT_SELECTOR_DESCRIPTION = "Endpoint full key, exact or unique host/IP prefix, user@host, host:port, or unique note prefix";
 const CACHE_KEY = "__piHpcCredentialCacheV1";
 const cacheHost = globalThis as typeof globalThis & { [CACHE_KEY]?: CredentialCache };
-const credentialCache = cacheHost[CACHE_KEY] ??= { passwords: new Map<string, string>() };
-const clientLastErrors = new WeakMap<Client, Error>();
+const credentialCache = cacheHost[CACHE_KEY] ??= { passwords: new Map<string, string>(), keyPassphrases: new Map<string, string>() };
+credentialCache.keyPassphrases ??= new Map<string, string>();
 
 function runCommand(command: string, args: string[], input?: string): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -466,77 +461,6 @@ export class PersistentCredentialStore {
 
 const persistentCredentials = new PersistentCredentialStore(CREDENTIALS_FILE, resolveCredentialCodecs());
 
-export function probeSshAgent(socketPath: string, timeoutMs = SSH_AGENT_PROBE_TIMEOUT_MS): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (usable: boolean) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(usable);
-    };
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    try {
-      createAgent(socketPath).getIdentities((error, identities) => {
-        finish(!error && Array.isArray(identities) && identities.length > 0);
-      });
-    } catch {
-      finish(false);
-    }
-  });
-}
-
-async function usableSshAgentPath(): Promise<string | undefined> {
-  const socketPath = process.env.SSH_AUTH_SOCK?.trim();
-  if (!socketPath) return undefined;
-  return await probeSshAgent(socketPath) ? socketPath : undefined;
-}
-
-function shellWords(input: string): string[] {
-  const words: string[] = [];
-  let word = "";
-  let quoteChar: "'" | '"' | null = null;
-  let escaped = false;
-  for (const ch of input.trim()) {
-    if (escaped) { word += ch; escaped = false; continue; }
-    if (ch === "\\" && quoteChar !== "'") { escaped = true; continue; }
-    if (quoteChar) { if (ch === quoteChar) quoteChar = null; else word += ch; continue; }
-    if (ch === "'" || ch === '"') { quoteChar = ch; continue; }
-    if (/\s/.test(ch)) { if (word) { words.push(word); word = ""; } }
-    else word += ch;
-  }
-  if (escaped || quoteChar) throw new Error("Incomplete quoting or escaping in SSH command");
-  if (word) words.push(word);
-  return words;
-}
-
-function parseSshCommand(command: string): ParsedSsh {
-  const args = shellWords(command);
-  if (args[0] !== "ssh") throw new Error("Command must start with ssh, for example: ssh root@host -p 22");
-  let port = 22;
-  let username = process.env.USER || "root";
-  let target: string | undefined;
-  for (let i = 1; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === "-p") { port = Number(args[++i]); continue; }
-    if (arg.startsWith("-p") && arg.length > 2) { port = Number(arg.slice(2)); continue; }
-    if (arg === "-l") { username = args[++i] || username; continue; }
-    if (arg.startsWith("-")) throw new Error(`Unsupported SSH option ${arg}; only -p and -l are currently supported`);
-    if (!target) target = arg;
-    else throw new Error("Unexpected extra argument in SSH command");
-  }
-  if (!target || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid SSH host or port");
-  const at = target.lastIndexOf("@");
-  const host = at >= 0 ? target.slice(at + 1) : target;
-  if (at >= 0) username = target.slice(0, at);
-  if (!host || !username) throw new Error("Invalid SSH username or host");
-  return { host, port, username, label: `${username}@${host}:${port}`, command };
-}
-
-function cacheId(config: ParsedSsh): string {
-  return `${config.username}@${config.host}:${config.port}`;
-}
-
 /**
  * Canonical endpoint key shape: `user@host:port`.
  * Selectors are deliberately forgiving because the model (and the user) often
@@ -553,7 +477,7 @@ export function normalizeEndpointSelector(requested: string): string {
     const positional: string[] = [];
     for (let index = 0; index < words.length; index += 1) {
       const word = words[index]!;
-      if (word === "-p" || word === "-l") { index += 1; continue; }
+      if (word === "-p" || word === "-l" || word === "-i" || word === "-J" || word === "-o") { index += 1; continue; }
       if (word.startsWith("-")) continue;
       positional.push(word);
     }
@@ -581,7 +505,7 @@ function selectorAddress(requested: string): { host: string; port?: string } | u
  */
 export function endpointSelectorMatches(
   keys: string[],
-  endpoints: Record<string, { note?: string } | undefined>,
+  endpoints: Record<string, { note?: string; sshCommand?: string } | undefined>,
   requested: string,
 ): string[] {
   const needle = normalizeEndpointSelector(requested);
@@ -593,6 +517,10 @@ export function endpointSelectorMatches(
     if (match) {
       const [, username, host, port] = match;
       values.push(host!, `${host}:${port}`, `${username}@${host}`);
+    }
+    if (endpoint?.sshCommand) {
+      const aliasTarget = normalizeEndpointSelector(endpoint.sshCommand);
+      if (aliasTarget) values.push(aliasTarget);
     }
     if (endpoint?.note?.trim()) values.push(endpoint.note.trim());
     return values.map((value) => value.toLowerCase());
@@ -714,10 +642,6 @@ function parseForwardSpec(value: string): ForwardSpec {
   return { localPort, remoteHost, remotePort };
 }
 
-function quote(value: string): string {
-  return `'${value.replace(/'/g, `'"'"'`)}'`;
-}
-
 function parseDisplayLines(value: unknown): number {
   const lines = typeof value === "number" ? value : Number(value);
   if (!Number.isInteger(lines) || lines < 1 || lines > DEFAULT_MAX_LINES) {
@@ -772,7 +696,6 @@ function normalizeRemoteConfig(config: RemoteConfig): RemoteConfig {
     };
   }
 
-  let activeEndpoint = config.activeEndpoint;
   if (config.sshCommand) {
     try {
       const key = cacheId(parseSshCommand(config.sshCommand));
@@ -782,11 +705,8 @@ function normalizeRemoteConfig(config: RemoteConfig): RemoteConfig {
         ...(config.remoteCwd !== undefined ? { remoteCwd: config.remoteCwd } : {}),
         ...(config.forwards !== undefined ? { forwards: config.forwards } : {}),
       };
-      activeEndpoint ??= key;
     } catch {}
   }
-  if (activeEndpoint && !endpoints[activeEndpoint]) activeEndpoint = undefined;
-  activeEndpoint ??= Object.keys(endpoints)[0];
   let displayLines: number | undefined;
   try { displayLines = config.displayLines === undefined ? undefined : parseDisplayLines(config.displayLines); }
   catch { displayLines = undefined; }
@@ -795,7 +715,6 @@ function normalizeRemoteConfig(config: RemoteConfig): RemoteConfig {
   catch { defaultTimeout = undefined; }
 
   return {
-    ...(activeEndpoint ? { activeEndpoint } : {}),
     ...(Object.keys(endpoints).length ? { endpoints } : {}),
     ...(displayLines !== undefined ? { displayLines } : {}),
     ...(defaultTimeout !== undefined ? { defaultTimeout } : {}),
@@ -817,12 +736,9 @@ function endpointConfig(config: RemoteConfig, command: string): RemoteEndpointCo
   catch { return {}; }
 }
 
-function activeEndpointConfig(config: RemoteConfig): RemoteEndpointConfig | undefined {
-  return config.activeEndpoint ? config.endpoints?.[config.activeEndpoint] : undefined;
-}
-
-function activeSshCommand(config = loadRemoteConfig()): string | undefined {
-  return activeEndpointConfig(config)?.sshCommand;
+function singleConfiguredCommand(config = loadRemoteConfig()): string | undefined {
+  const entries = Object.values(config.endpoints ?? {});
+  return entries.length === 1 ? entries[0]?.sshCommand : undefined;
 }
 
 function endpointDisplayLabel(endpoint: ParsedSsh): string {
@@ -830,12 +746,11 @@ function endpointDisplayLabel(endpoint: ParsedSsh): string {
   return endpoint.label;
 }
 
-function saveEndpointConfig(command: string, updates: RemoteEndpointConfig, makeActive = false): void {
+function saveEndpointConfig(command: string, updates: RemoteEndpointConfig): void {
   const config = loadRemoteConfig();
   const key = cacheId(parseSshCommand(command));
   saveRemoteConfig({
     ...config,
-    ...(makeActive ? { activeEndpoint: key } : {}),
     endpoints: {
       ...(config.endpoints ?? {}),
       [key]: { ...endpointConfig(config, command), sshCommand: command, ...updates },
@@ -995,74 +910,6 @@ function renderRemoteExecCall(title: string, args: any, theme: any): Component {
   const head = theme.fg("toolTitle", theme.bold(`${title} `)) + (endpoint ? theme.fg("muted", endpoint) : "");
   if (!command) return new Text(head, 0, 0);
   return new Text(`${head}\n${theme.fg("muted", "$")} ${theme.fg("toolOutput", truncateToWidth(command, 200))}`, 0, 0);
-}
-
-export function probeFingerprint(config: ParsedSsh): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const client = new Client();
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (!settled) { settled = true; client.end(); reject(new Error("Connection timed out")); }
-    }, 10000);
-    client.on("error", (error) => {
-      if (!settled) { settled = true; clearTimeout(timer); reject(error); }
-    });
-    client.connect({
-      host: config.host,
-      port: config.port,
-      username: config.username,
-      readyTimeout: 8000,
-      hostHash: "sha256",
-      hostVerifier: (hash: string) => {
-        if (!settled) { settled = true; clearTimeout(timer); resolve(hash); }
-        setImmediate(() => client.end());
-        return false;
-      },
-    });
-  });
-}
-
-export async function connect(config: ParsedSsh, password: string | undefined, fingerprint: string): Promise<Client> {
-  const agentPath = await usableSshAgentPath();
-  return new Promise((resolve, reject) => {
-    const client = new Client();
-    let settled = false;
-    const options: ConnectConfig = {
-      host: config.host,
-      port: config.port,
-      username: config.username,
-      ...(password ? { password } : {}),
-      ...(agentPath ? { agent: agentPath } : {}),
-      readyTimeout: 12000,
-      keepaliveInterval: 15000,
-      keepaliveCountMax: 3,
-      hostHash: "sha256",
-      hostVerifier: (hash: string) => hash === fingerprint,
-    };
-    client.on("error", (error: Error & { level?: string }) => {
-      clientLastErrors.set(client, error);
-      // ssh2 emits an intermediate `error` when an agent is unavailable and
-      // then continues to the next authentication method. Consuming that
-      // event is required: a one-shot listener would be removed here and the
-      // later terminal authentication error would crash Node as an unhandled
-      // EventEmitter `error` event.
-      if (error.level === "agent") return;
-      if (!settled) {
-        settled = true;
-        reject(error);
-      }
-    });
-    client.once("ready", () => {
-      if (settled) return;
-      settled = true;
-      resolve(client);
-    });
-    try { client.connect(options); }
-    catch (error) {
-      settled = true;
-      reject(error);
-    }
-  });
 }
 
 /** Optional hooks for cancellation and streaming output previews. */
@@ -1265,14 +1112,6 @@ export function isReconnectable(error: unknown): boolean {
   // a real transport drop and must still be retried.
   if (/^transfer aborted$|stalled: no data moved/i.test(message)) return false;
   return /channel open failure|open failed|not connected|no response|econnreset|econnrefused|etimedout|ehostunreach|epipe|connection (?:lost|closed|aborted)|sftp channel closed|channel closed|session termination|unable to start subsystem|socket.*closed|client is not connected/i.test(message);
-}
-
-function isAuthenticationFailure(error: unknown): boolean {
-  const value = error as { message?: unknown; level?: unknown } | null;
-  const message = typeof value?.message === "string" ? value.message : String(error);
-  return value?.level === "client-authentication"
-    || value?.level === "agent"
-    || /authentication methods failed|authentication failure|permission denied|failed to connect to agent|failed to retrieve identities/i.test(message);
 }
 
 // ============================================================================
@@ -1694,6 +1533,14 @@ export function passwordPromptText(label: string, hint?: string, waiting = 0): s
   return `SSH password for ${label}${detail ? ` (${detail})` : ""} — Enter submits, Esc skips:`;
 }
 
+async function askSecretPrompt(ctx: any, prompt: string, fallbackLabel = "secret"): Promise<string | null> {
+  return withUiDialog(async () => {
+    if (ctx.mode !== "tui") return (await ctx.ui.input(prompt, fallbackLabel)) ?? null;
+    return ctx.ui.custom((tui: any, _theme: any, _keys: any, done: (value: string | null) => void) =>
+      new PasswordInput(prompt, done, () => tui.requestRender()));
+  });
+}
+
 async function askPassword(ctx: any, label: string, hint?: string): Promise<string | null> {
   return withUiDialog(async () => {
     // Inside the queue this prompt already counts itself; the rest are behind it.
@@ -1706,14 +1553,12 @@ async function askPassword(ctx: any, label: string, hint?: string): Promise<stri
 
 export default function sshRemoteExtension(pi: ExtensionAPI) {
   const localCwd = process.cwd();
-  let remote: RemoteState | null = null;
-  let routeRemoteTools = false;
   let currentCtx: any;
   const connections = new Map<string, RemoteState>();
   const reconnectPromises = new Map<string, Promise<RemoteState>>();
-  const forwardServers = new Map<number, Server>();
+  const forwardServers = new Map<number, { server: Server; endpointKey: string }>();
   let lastConnectionError: string | undefined;
-  let lastCommand = credentialCache.resume?.command ?? activeSshCommand() ?? "";
+  let lastCommand = credentialCache.resumeCommands?.[0] ?? singleConfiguredCommand() ?? "";
   const REMOTE_ABSOLUTE_MARKER = "__pi_ssh_remote_absolute__";
   const REMOTE_HOME_MARKER = "__pi_ssh_remote_home__";
 
@@ -1753,10 +1598,12 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     const keys = connectedOnly ? [...connections.keys()] : Object.keys(config.endpoints ?? {});
     const requested = selector?.trim();
     if (!requested) {
-      const activeKey = remote ? cacheId(remote) : config.activeEndpoint;
-      if (activeKey && (!connectedOnly || connections.has(activeKey))) return activeKey;
       if (keys.length === 1) return keys[0]!;
-      throw new Error(connectedOnly ? "No active SSH connection" : "No SSH endpoint selected");
+      throw new Error(
+        keys.length === 0
+          ? (connectedOnly ? "No live SSH connections" : "No SSH endpoints configured")
+          : `Multiple SSH endpoints exist (${keys.join(", ")}); specify endpoint explicitly`,
+      );
     }
     const matches = endpointSelectorMatches(keys, config.endpoints ?? {}, requested);
     if (matches.length !== 1) {
@@ -1784,52 +1631,114 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     if (connecting.length) {
       const shown = connecting.length > 3 ? `${connecting.slice(0, 3).join(", ")}, +${connecting.length - 3}` : connecting.join(", ");
       ctx.ui.setStatus("ssh-remote", ctx.ui.theme.fg("warning", `SSH connecting ${shown}…${count ? ` · ${count} connected` : ""}`));
-    } else if (!remote) {
-      ctx.ui.setStatus("ssh-remote", count ? ctx.ui.theme.fg("accent", `SSH ${count} connected · tools local`) : undefined);
-    } else if (routeRemoteTools) {
-      ctx.ui.setStatus("ssh-remote", ctx.ui.theme.fg("accent", `SSH ${count} connected · active ${endpointDisplayLabel(remote)}:${remote.cwd}`));
+    } else if (count || forwardServers.size) {
+      const parts = [
+        count ? `SSH ${count} connected` : "SSH pool idle",
+        ...(forwardServers.size ? [`tunnels ${[...forwardServers.keys()].sort((a, b) => a - b).join(",")}`] : []),
+      ];
+      ctx.ui.setStatus("ssh-remote", ctx.ui.theme.fg("accent", parts.join(" · ")));
     } else {
-      ctx.ui.setStatus("ssh-remote", ctx.ui.theme.fg("accent", `SSH ${count} connected · selected ${endpointDisplayLabel(remote)} · tools local${forwardServers.size ? ` · tunnels ${[...forwardServers.keys()].join(",")}` : ""}`));
+      ctx.ui.setStatus("ssh-remote", undefined);
     }
   };
 
-  const connectionSnapshot = () => {
-    const config = loadRemoteConfig();
-    return [...connections.entries()].map(([endpoint, state]) => ({
+  const connectionSnapshot = () =>
+    [...connections.entries()].map(([endpoint, state]) => ({
       endpoint,
       cwd: state.cwd,
-      selected: Boolean(remote && cacheId(remote) === endpoint),
       passwordSaved: persistentCredentials.has(endpoint),
     }));
-  };
 
   const attachClient = (state: RemoteState) => {
     const { client } = state;
     const endpointKey = cacheId(state);
     client.on("close", () => {
       if (connections.get(endpointKey)?.client !== client) return;
-      if (remote?.client !== client) {
-        connections.delete(endpointKey);
-        if (currentCtx) status(currentCtx);
-        return;
-      }
-      if (currentCtx) currentCtx.ui.setStatus("ssh-remote", currentCtx.ui.theme.fg("warning", `SSH remote reconnecting ${endpointDisplayLabel(state)}…`));
+      if (currentCtx) currentCtx.ui.setStatus("ssh-remote", currentCtx.ui.theme.fg("warning", `SSH reconnecting ${endpointDisplayLabel(state)}…`));
       void reconnectEndpoint(endpointKey).catch((error) => {
         connections.delete(endpointKey);
-        if (remote?.client === client) remote = null;
         if (currentCtx) {
           status(currentCtx);
-          currentCtx.ui.notify(`SSH remote automatic reconnection failed (${endpointKey}): ${(error as Error).message}`, "error");
+          currentCtx.ui.notify(`SSH automatic reconnection failed (${endpointKey}): ${(error as Error).message}`, "error");
         }
       });
     });
   };
 
-  const establish = async (parsed: ParsedSsh, password: string | undefined, cwd: string): Promise<RemoteState> => {
-    const key = `${parsed.host}:${parsed.port}`;
-    const fingerprint = loadKnownHosts()[key];
-    if (!fingerprint) throw new Error(`Host ${key} is not trusted; connect interactively with /remote first`);
-    const client = await connect(parsed, password, fingerprint);
+  const passwordStore: HopPasswordStore = {
+    get: (hop) => getCachedPassword(hop),
+    set: (hop, password) => setCachedPassword(hop, password),
+    delete: (hop) => deleteCachedPassword(hop),
+  };
+
+  const connectHopClient = async (parsed: ParsedSsh, ctx?: any): Promise<Client> => {
+    const hops: ParsedSsh[] = [...(parsed.jumps ?? []), parsed];
+    const clients: Client[] = [];
+    const closeRoute = () => {
+      for (const client of clients.splice(0).reverse()) {
+        try { client.end(); } catch {}
+      }
+    };
+    try {
+      let parent: Client | undefined;
+      for (const hop of hops) {
+        const socket = parent ? () => jumpSocket(parent!, hop) : async () => undefined;
+        const key = `${hop.host}:${hop.port}`;
+        const savedFingerprint = loadKnownHosts()[key];
+        let fingerprint = savedFingerprint;
+        if (!ctx) {
+          if (!fingerprint) throw new Error(`Host ${key} is not trusted; connect interactively with /remote first`);
+        } else {
+          const probed = await probeFingerprint(hop, await socket());
+          // Host-key dialogs share the password prompt queue: two unverified hosts
+          // opened in one turn must not overwrite each other's dialog.
+          if (!savedFingerprint) {
+            const trusted = await withUiDialog(() => Promise.resolve(ctx.ui.confirm(
+              "Trust SSH host",
+              `${hop.label}\nHost key: ${displayFingerprint(probed)}\nTrust and save this key?`,
+            )));
+            if (!trusted) throw new CancelledAuthError("The host key was not trusted");
+            saveKnownHost(key, probed);
+          } else if (savedFingerprint !== probed) {
+            const trusted = await withUiDialog(() => Promise.resolve(ctx.ui.confirm(
+              "SSH host key changed",
+              `${hop.label}\nPrevious key: ${displayFingerprint(savedFingerprint)}\nNew key: ${displayFingerprint(probed)}\nVerify the server identity. Update the saved key and continue?`,
+            )));
+            if (!trusted) throw new CancelledAuthError("The changed host key was rejected");
+            saveKnownHost(key, probed);
+          }
+          fingerprint = probed;
+        }
+        const client = await authenticateHop({
+          hop,
+          fingerprint: fingerprint!,
+          socket,
+          keyPassphrases: credentialCache.keyPassphrases,
+          passwordStore,
+          ...(ctx ? {
+            promptPassphrase: (message: string) => askSecretPrompt(ctx, message, "passphrase"),
+            promptPassword: (label: string, hint: string) => askPassword(ctx, label, hint),
+            onPersistenceWarning: (error?: string) => {
+              ctx.ui.notify(
+                `SSH connected, but the password could not be saved (${error || "no credential backend available"}); it stays in this Pi process only.`,
+                "warning",
+              );
+            },
+          } : {}),
+        });
+        clients.push(client);
+        client.once("close", closeRoute);
+        parent = client;
+      }
+      return clients[clients.length - 1]!;
+    } catch (error) {
+      closeRoute();
+      throw error;
+    }
+  };
+
+  const establish = async (parsed: ParsedSsh, cwd: string, ctx?: any): Promise<RemoteState> => {
+    const client = await connectHopClient(parsed, ctx);
     try {
       const cdCommand = cwd === FALLBACK_REMOTE_CWD ? "cd -- ~" : `cd -- ${quote(cwd)}`;
       // A short budget: a host that cannot answer `cd` in time is not usable, and
@@ -1853,28 +1762,14 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     const current = connections.get(endpointKey);
     const config = loadRemoteConfig();
     const saved = config.endpoints?.[endpointKey];
-    const resume = credentialCache.resume && cacheId(parseSshCommand(credentialCache.resume.command)) === endpointKey
-      ? credentialCache.resume
-      : undefined;
-    const command = current?.command ?? resume?.command ?? saved?.sshCommand;
-    const cwd = current?.cwd ?? resume?.cwd ?? saved?.remoteCwd ?? FALLBACK_REMOTE_CWD;
+    const command = current?.command ?? saved?.sshCommand;
+    const cwd = current?.cwd ?? saved?.remoteCwd ?? FALLBACK_REMOTE_CWD;
     if (!command) throw new Error(`No SSH endpoint configuration for ${endpointKey}`);
     const parsed = parseSshCommand(command);
-    const password = await getCachedPassword(parsed);
     const reconnecting = (async () => {
       const oldClient = current?.client;
-      let next: RemoteState;
-      try {
-        next = await establish(parsed, password, cwd);
-      } catch (error) {
-        if (password && isAuthenticationFailure(error)) deleteCachedPassword(parsed);
-        throw error;
-      }
+      const next = await establish(parsed, cwd);
       connections.set(endpointKey, next);
-      if (remote && cacheId(remote) === endpointKey) {
-        remote = next;
-        credentialCache.resume = { command: parsed.command, cwd: next.cwd };
-      }
       oldClient?.end();
       if (currentCtx) status(currentCtx);
       return next;
@@ -1882,15 +1777,6 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     reconnectPromises.set(endpointKey, reconnecting);
     return reconnecting;
   }
-
-  const reconnectRemote = async (): Promise<RemoteState> => {
-    const endpointKey = remote
-      ? cacheId(remote)
-      : credentialCache.resume
-        ? cacheId(parseSshCommand(credentialCache.resume.command))
-        : resolveEndpointKey(undefined);
-    return reconnectEndpoint(endpointKey);
-  };
 
   const withReconnectFor = async <T>(endpointKey: string, operation: (client: Client) => Promise<T>): Promise<T> => {
     const state = connections.get(endpointKey);
@@ -1903,13 +1789,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     }
   };
 
-  const withReconnect = async <T>(operation: (client: Client) => Promise<T>): Promise<T> => {
-    if (!remote) throw new Error("SSH remote is not connected");
-    return withReconnectFor(cacheId(remote), operation);
-  };
-
-  const changeRemoteCwd = async (requested: string, ctx: any, state = remote): Promise<string> => {
-    if (!state) throw new Error("SSH remote is not connected");
+  const changeRemoteCwd = async (requested: string, ctx: any, state: RemoteState): Promise<string> => {
     const target = requested.trim() || FALLBACK_REMOTE_CWD;
     const targetCommand = target === FALLBACK_REMOTE_CWD ? "cd -- ~" : `cd -- ${quote(target)}`;
     const endpointKey = cacheId(state);
@@ -1920,9 +1800,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     const current = connections.get(endpointKey);
     if (current) current.cwd = resolved;
     state.cwd = resolved;
-    const isActive = Boolean(remote && cacheId(remote) === endpointKey);
-    if (isActive) credentialCache.resume = { command: state.command, cwd: resolved };
-    saveEndpointConfig(state.command, { remoteCwd: resolved }, isActive);
+    saveEndpointConfig(state.command, { remoteCwd: resolved });
     status(ctx);
     return resolved;
   };
@@ -1946,7 +1824,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
    */
   const pendingConnects = new Map<string, Promise<RemoteState | null>>();
 
-  const connectInteractive = async (command: string, ctx: any, cwd?: string, activate = false): Promise<RemoteState | null> => {
+  const connectInteractive = async (command: string, ctx: any, cwd?: string): Promise<RemoteState | null> => {
     let parsed: ParsedSsh;
     try { parsed = parseSshCommand(command); }
     catch (error) {
@@ -1958,37 +1836,21 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     const endpointKey = cacheId(parsed);
 
     const inFlight = pendingConnects.get(endpointKey);
-    if (inFlight) {
-      const shared = await inFlight;
-      if (shared && activate && remote !== shared) {
-        remote = shared;
-        credentialCache.resume = { command: shared.command, cwd: shared.cwd };
-        lastCommand = shared.command;
-        saveEndpointConfig(shared.command, { remoteCwd: shared.cwd }, true);
-        status(ctx);
-      }
-      return shared;
-    }
+    if (inFlight) return inFlight;
 
-    const attempt = connectParsed(parsed, command, ctx, cwd, activate)
+    const attempt = connectParsed(parsed, command, ctx, cwd)
       .finally(() => { if (pendingConnects.get(endpointKey) === attempt) pendingConnects.delete(endpointKey); });
     pendingConnects.set(endpointKey, attempt);
     return attempt;
   };
 
-  const connectParsed = async (parsed: ParsedSsh, command: string, ctx: any, cwd?: string, activate = false): Promise<RemoteState | null> => {
+  const connectParsed = async (parsed: ParsedSsh, command: string, ctx: any, cwd?: string): Promise<RemoteState | null> => {
     const endpointKey = cacheId(parsed);
     const existing = connections.get(endpointKey);
     if (existing) {
-      const select = activate || !remote;
-      if (select) {
-        remote = existing;
-        credentialCache.resume = { command: existing.command, cwd: existing.cwd };
-        lastCommand = existing.command;
-        saveEndpointConfig(existing.command, { remoteCwd: existing.cwd }, true);
-      }
+      lastCommand = existing.command;
       status(ctx);
-      ctx.ui.notify(`SSH remote already connected: ${endpointDisplayLabel(existing)}:${existing.cwd}${select ? " (selected)" : ""}`, "info");
+      ctx.ui.notify(`SSH remote already connected: ${endpointDisplayLabel(existing)}:${existing.cwd}`, "info");
       return existing;
     }
 
@@ -1996,65 +1858,19 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     connectingLabels.add(label);
     status(ctx);
     try {
-      const key = `${parsed.host}:${parsed.port}`;
-      const savedFingerprint = loadKnownHosts()[key];
-      const fingerprint = await probeFingerprint(parsed);
-      // Host-key dialogs share the password prompt queue: two unverified hosts
-      // opened in one turn must not overwrite each other's dialog.
-      if (!savedFingerprint) {
-        const trusted = await withUiDialog(() => Promise.resolve(ctx.ui.confirm("Trust SSH host", `${parsed.label}\nHost key: ${displayFingerprint(fingerprint)}\nTrust and save this key?`)));
-        if (!trusted) { lastConnectionError = "The host key was not trusted"; return null; }
-        saveKnownHost(key, fingerprint);
-      } else if (savedFingerprint !== fingerprint) {
-        const trusted = await withUiDialog(() => Promise.resolve(ctx.ui.confirm(
-          "SSH host key changed",
-          `${parsed.label}\nPrevious key: ${displayFingerprint(savedFingerprint)}\nNew key: ${displayFingerprint(fingerprint)}\nVerify the server identity. Update the saved key and continue?`,
-        )));
-        if (!trusted) { lastConnectionError = "The changed host key was rejected"; return null; }
-        saveKnownHost(key, fingerprint);
-      }
-
-      let password = await getCachedPassword(parsed);
-      let passwordWasPrompted = false;
-      let next: RemoteState;
-      try {
-        next = await establish(parsed, password, cwd ?? configuredCwd(command));
-      } catch (error) {
-        if (!isAuthenticationFailure(error)) throw error;
-        const hadSavedPassword = password !== undefined;
-        if (hadSavedPassword) deleteCachedPassword(parsed);
-        password = await askPassword(ctx, label, hadSavedPassword ? "saved password rejected" : "no saved password") ?? undefined;
-        if (!password) {
-          lastConnectionError = "SSH authentication failed and no replacement password was provided";
-          return null;
-        }
-        passwordWasPrompted = true;
-        next = await establish(parsed, password, cwd ?? configuredCwd(command));
-      }
+      const next = await establish(parsed, cwd ?? configuredCwd(command), ctx);
       connections.set(endpointKey, next);
-      if (passwordWasPrompted && password) {
-        const persistence = await setCachedPassword(parsed, password);
-        if (!persistence.persisted) {
-          ctx.ui.notify(`SSH connected, but the password could not be saved (${persistence.error || "no credential backend available"}); it stays in this Pi process only.`, "warning");
-        }
-      }
-      // Selection is decided once the dial is done: when several first-time
-      // connections run in parallel, the first one to finish becomes active
-      // instead of the last one started stealing the selection.
-      const shouldSelect = activate || !remote;
-      if (shouldSelect) {
-        remote = next;
-        credentialCache.resume = { command, cwd: next.cwd };
-        lastCommand = command;
-      }
+      lastCommand = command;
       lastConnectionError = undefined;
-      saveEndpointConfig(command, { remoteCwd: next.cwd }, shouldSelect);
-      ctx.ui.notify(`SSH remote connected: ${endpointDisplayLabel(next)}:${next.cwd}${shouldSelect ? " (selected)" : ""}; built-in tools remain ${routeRemoteTools ? "remote-routed" : "local"}`, "info");
+      saveEndpointConfig(command, { remoteCwd: next.cwd });
+      ctx.ui.notify(`SSH remote connected: ${endpointDisplayLabel(next)}:${next.cwd}`, "info");
       return next;
     } catch (error) {
       if (isAuthenticationFailure(error)) deleteCachedPassword(parsed);
       lastConnectionError = (error as Error).message;
-      ctx.ui.notify(`SSH remote connection failed: ${lastConnectionError}`, "error");
+      if (!(error instanceof CancelledAuthError)) {
+        ctx.ui.notify(`SSH remote connection failed: ${lastConnectionError}`, "error");
+      }
       return null;
     } finally {
       connectingLabels.delete(label);
@@ -2062,29 +1878,14 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     }
   };
 
-  const ensureConnected = async (ctx: any, selector?: string, activate = false): Promise<RemoteState> => {
-    if (!selector && remote) return remote;
-    if (selector) {
-      const endpointKey = resolveEndpointKey(selector);
-      const connected = connections.get(endpointKey);
-      if (connected) return connected;
-      const command = loadRemoteConfig().endpoints?.[endpointKey]?.sshCommand;
-      if (!command) throw new Error(`Endpoint has no SSH command: ${endpointKey}`);
-      const state = await connectInteractive(command, ctx, configuredCwd(command), activate);
-      if (!state) throw new Error(`SSH connection was cancelled or failed: ${endpointKey}`);
-      return state;
-    }
-    if (credentialCache.resume) {
-      const endpointKey = cacheId(parseSshCommand(credentialCache.resume.command));
-      const state = await reconnectEndpoint(endpointKey);
-      remote = state;
-      connections.set(endpointKey, state);
-      return state;
-    }
-    const command = lastCommand || activeSshCommand();
-    if (!command) throw new Error("No SSH endpoint configured; use /remote ssh USER@HOST -p PORT");
-    const state = await connectInteractive(command, ctx, configuredCwd(command), activate);
-    if (!state) throw new Error("SSH remote connection was cancelled or failed");
+  const ensureConnected = async (ctx: any, selector?: string): Promise<RemoteState> => {
+    const endpointKey = resolveEndpointKey(selector);
+    const connected = connections.get(endpointKey);
+    if (connected) return connected;
+    const command = loadRemoteConfig().endpoints?.[endpointKey]?.sshCommand;
+    if (!command) throw new Error(`Endpoint has no SSH command: ${endpointKey}`);
+    const state = await connectInteractive(command, ctx, configuredCwd(command));
+    if (!state) throw new Error(`SSH connection was cancelled or failed: ${endpointKey}`);
     return state;
   };
 
@@ -2113,12 +1914,17 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         resolve();
       });
     });
-    forwardServers.set(spec.localPort, server);
+    forwardServers.set(spec.localPort, { server, endpointKey });
   };
 
-  const stopForwards = async (): Promise<void> => {
-    const servers = [...forwardServers.values()];
-    forwardServers.clear();
+  const stopForwards = async (endpointKey?: string): Promise<void> => {
+    const servers: Server[] = [];
+    for (const [port, entry] of forwardServers.entries()) {
+      if (!endpointKey || entry.endpointKey === endpointKey) {
+        servers.push(entry.server);
+        forwardServers.delete(port);
+      }
+    }
     await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
   };
 
@@ -2128,12 +1934,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     connections.delete(endpointKey);
     reconnectPromises.delete(endpointKey);
     if (forgetPassword) deleteCachedPassword(previous);
-    if (remote && cacheId(remote) === endpointKey) {
-      remote = null;
-      routeRemoteTools = false;
-      credentialCache.resume = undefined;
-      void stopForwards();
-    }
+    void stopForwards(endpointKey);
     previous.client.end();
     status(ctx);
     return endpointKey;
@@ -2143,9 +1944,6 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     const states = [...connections.values()];
     connections.clear();
     reconnectPromises.clear();
-    remote = null;
-    routeRemoteTools = false;
-    credentialCache.resume = undefined;
     void stopForwards();
     for (const state of states) {
       if (forgetPasswords) deleteCachedPassword(state);
@@ -2157,7 +1955,16 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
 
   const forgetEndpoint = (ctx: any, selector?: string): string => {
     const endpointKey = resolveEndpointKey(selector, false);
-    if (connections.has(endpointKey)) disconnectEndpoint(ctx, endpointKey, false);
+    const live = connections.get(endpointKey);
+    if (live) {
+      clearKeyPassphrases(credentialCache.keyPassphrases, live);
+      disconnectEndpoint(ctx, endpointKey, false);
+    } else {
+      const cmd = loadRemoteConfig().endpoints?.[endpointKey]?.sshCommand;
+      if (cmd) {
+        try { clearKeyPassphrases(credentialCache.keyPassphrases, parseSshCommand(cmd)); } catch {}
+      }
+    }
     deleteCachedPasswordById(endpointKey);
     status(ctx);
     return endpointKey;
@@ -2165,6 +1972,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
 
   const forgetAllPasswords = (ctx: any): { disconnected: number; forgotten: number } => {
     const disconnected = disconnectAll(ctx, false);
+    credentialCache.keyPassphrases.clear();
     const forgotten = clearCachedPasswords();
     return { disconnected, forgotten };
   };
@@ -2193,42 +2001,6 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     const write = remoteWriteOps(state);
     return { readFile: read.readFile, access: read.access, writeFile: write.writeFile };
   };
-
-  const openExecChannel = async (state: RemoteState, command: string, pty = true): Promise<ClientChannel> =>
-    withReconnectFor(cacheId(state), (client) => new Promise<ClientChannel>((resolve, reject) => {
-      const options: any = pty ? { pty: { term: "xterm", rows: 40, cols: 160 } } : {};
-      client.exec(command, options, (error, stream) => error ? reject(error) : resolve(stream));
-    }));
-
-  const remoteBashOps = (state: RemoteState): BashOperations => ({
-    exec: (command, cwd, { onData, signal, timeout }) => new Promise((resolve, reject) => {
-      const timeoutSeconds = parseRemoteTimeout(timeout ?? configuredRemoteTimeout(cacheId(state)));
-      const remoteCommand = withRemoteTimeout(command, timeoutSeconds);
-      const full = `cd -- ${quote(mapPath(state, cwd))} && ${remoteCommand}`;
-      void openExecChannel(state, full, true).then((stream) => {
-        let timedOut = false;
-        const timer = setTimeout(() => { timedOut = true; stream.close(); }, (timeoutSeconds + 8) * 1000);
-        let abortTimer: ReturnType<typeof setTimeout> | undefined;
-        const abort = () => {
-          try { stream.signal("INT"); } catch { /* ignore */ }
-          abortTimer = setTimeout(() => stream.close(), 1200);
-        };
-        signal?.addEventListener("abort", abort, { once: true });
-        if (signal?.aborted) abort();
-        const cleanChunk = (chunk: Buffer) => onData(Buffer.from(sanitizePtyOutput(chunk.toString("utf8")), "utf8"));
-        stream.on("data", cleanChunk);
-        if (stream.stderr) stream.stderr.on("data", cleanChunk);
-        stream.on("close", (code: number | null) => {
-          clearTimeout(timer);
-          if (abortTimer) clearTimeout(abortTimer);
-          signal?.removeEventListener("abort", abort);
-          if (signal?.aborted) reject(new Error("aborted"));
-          else if (timedOut || code === 124 || code === 137) reject(new Error(`timeout:${timeoutSeconds}`));
-          else resolve({ exitCode: code });
-        });
-      }, reject);
-    }),
-  });
 
   // ---- file-transfer closure helpers ----------------------------------------
 
@@ -2260,7 +2032,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     const states: RemoteState[] = [];
     const seen = new Set<string>();
     for (const selector of selectors) {
-      const state = await ensureConnected(ctx, selector, false);
+      const state = await ensureConnected(ctx, selector);
       const key = cacheId(state);
       if (!seen.has(key)) {
         seen.add(key);
@@ -2463,23 +2235,25 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     return stats;
   };
 
-  const localRead = createReadTool(localCwd);
-  const localWrite = createWriteTool(localCwd);
-  const localEdit = createEditTool(localCwd);
-  const localBash = createBashTool(localCwd);
-  const { prepareArguments: _readPrepareArguments, ...remoteReadBase } = localRead;
-  const { prepareArguments: _writePrepareArguments, ...remoteWriteBase } = localWrite;
-  const { prepareArguments: _editPrepareArguments, ...remoteEditBase } = localEdit;
-  pi.registerTool({ ...localRead, execute: (id, params, signal, update) => { const state = remote; return state && routeRemoteTools ? createReadTool(localCwd, { operations: remoteReadOps(state) }).execute(id, { ...params, path: prepareRemoteToolPath(params.path) }, signal, update) : localRead.execute(id, params, signal, update); } });
-  pi.registerTool({ ...localWrite, execute: (id, params, signal, update) => { const state = remote; return state && routeRemoteTools ? createWriteTool(localCwd, { operations: remoteWriteOps(state) }).execute(id, { ...params, path: prepareRemoteToolPath(params.path) }, signal, update) : localWrite.execute(id, params, signal, update); } });
-  pi.registerTool({ ...localEdit, execute: (id, params, signal, update) => { const state = remote; return state && routeRemoteTools ? createEditTool(localCwd, { operations: remoteEditOps(state) }).execute(id, { ...params, path: prepareRemoteToolPath(params.path) }, signal, update) : localEdit.execute(id, params, signal, update); } });
-  pi.registerTool({ ...localBash, execute: (id, params, signal, update) => { const state = remote; return state && routeRemoteTools ? createBashTool(localCwd, { operations: remoteBashOps(state) }).execute(id, params, signal, update) : localBash.execute(id, params, signal, update); } });
+  // Built-in tools resolve paths against ctx.cwd, while mapPath only translates paths under localCwd.
+  // Object.create keeps Pi's lazy context getters and non-enumerable members that a spread would drop.
+  const remoteToolContext = <T extends { cwd: string }>(ctx: T): T =>
+    ctx && Object.create(ctx, { cwd: { value: localCwd, enumerable: true } });
+
+  // AgentTool types execute with four parameters, while Pi's runtime passes a fifth context argument
+  // used by built-in tools (PI_* env vars, session cwd, model image limits).
+  type WithContext<T> = T & { execute(id: string, params: any, signal: AbortSignal | undefined, update: any, ctx: any): Promise<any> };
+  const withContext = <T extends object>(tool: T): WithContext<T> => tool as WithContext<T>;
+
+  const { prepareArguments: _readPrepareArguments, ...remoteReadBase } = createReadTool(localCwd);
+  const { prepareArguments: _writePrepareArguments, ...remoteWriteBase } = createWriteTool(localCwd);
+  const { prepareArguments: _editPrepareArguments, ...remoteEditBase } = createEditTool(localCwd);
 
   pi.registerTool({
     ...remoteReadBase,
     name: "ssh_remote_read",
     label: "SSH Remote Read",
-    description: "Read a file from a specific configured SSH endpoint without changing the active remote workspace.",
+    description: "Read a file from a specific configured SSH endpoint.",
     promptSnippet: "Read a file from a named SSH endpoint",
     parameters: Type.Object({
       endpoint: Type.String({ description: ENDPOINT_SELECTOR_DESCRIPTION }),
@@ -2488,9 +2262,9 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       limit: Type.Optional(Type.Number({ description: "Maximum number of lines to read" })),
     }),
     async execute(id, params, signal, update, ctx) {
-      const state = await ensureConnected(ctx, params.endpoint, false);
+      const state = await ensureConnected(ctx, params.endpoint);
       const { endpoint: _endpoint, ...readParams } = params;
-      return createReadTool(localCwd, { operations: remoteReadOps(state) }).execute(id, { ...readParams, path: prepareRemoteToolPath(readParams.path) }, signal, update);
+      return withContext(createReadTool(localCwd, { operations: remoteReadOps(state) })).execute(id, { ...readParams, path: prepareRemoteToolPath(readParams.path) }, signal, update, remoteToolContext(ctx));
     },
   });
 
@@ -2498,7 +2272,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     ...remoteWriteBase,
     name: "ssh_remote_write",
     label: "SSH Remote Write",
-    description: "Write a file on a specific configured SSH endpoint without changing the active remote workspace.",
+    description: "Write a file on a specific configured SSH endpoint.",
     promptSnippet: "Write a file on a named SSH endpoint",
     parameters: Type.Object({
       endpoint: Type.String({ description: ENDPOINT_SELECTOR_DESCRIPTION }),
@@ -2506,9 +2280,9 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       content: Type.String({ description: "Complete file content" }),
     }),
     async execute(id, params, signal, update, ctx) {
-      const state = await ensureConnected(ctx, params.endpoint, false);
+      const state = await ensureConnected(ctx, params.endpoint);
       const { endpoint: _endpoint, ...writeParams } = params;
-      return createWriteTool(localCwd, { operations: remoteWriteOps(state) }).execute(id, { ...writeParams, path: prepareRemoteToolPath(writeParams.path) }, signal, update);
+      return withContext(createWriteTool(localCwd, { operations: remoteWriteOps(state) })).execute(id, { ...writeParams, path: prepareRemoteToolPath(writeParams.path) }, signal, update, remoteToolContext(ctx));
     },
   });
 
@@ -2516,7 +2290,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     ...remoteEditBase,
     name: "ssh_remote_edit",
     label: "SSH Remote Edit",
-    description: "Apply exact text replacements to a file on a specific configured SSH endpoint without changing the active workspace.",
+    description: "Apply exact text replacements to a file on a specific configured SSH endpoint.",
     promptSnippet: "Edit a file on a named SSH endpoint",
     parameters: Type.Object({
       endpoint: Type.String({ description: ENDPOINT_SELECTOR_DESCRIPTION }),
@@ -2527,16 +2301,16 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       }), { minItems: 1 }),
     }),
     async execute(id, params, signal, update, ctx) {
-      const state = await ensureConnected(ctx, params.endpoint, false);
+      const state = await ensureConnected(ctx, params.endpoint);
       const { endpoint: _endpoint, ...editParams } = params;
-      return createEditTool(localCwd, { operations: remoteEditOps(state) }).execute(id, { ...editParams, path: prepareRemoteToolPath(editParams.path) }, signal, update);
+      return withContext(createEditTool(localCwd, { operations: remoteEditOps(state) })).execute(id, { ...editParams, path: prepareRemoteToolPath(editParams.path) }, signal, update, remoteToolContext(ctx));
     },
   });
 
   pi.registerTool({
     name: "ssh_remote_exec",
     label: "SSH Remote Exec",
-    description: "Execute a shell command on one specific SSH endpoint without switching the active workspace. Use this for cross-server inspection and coordination. REQUIRED: endpoint AND command are both mandatory on every call — there is no default server, so you must always pass an explicit endpoint selector (full key, host/IP, user@host, host:port, or unique note prefix); omitting endpoint fails validation with 'must have required properties endpoint'.",
+    description: "Execute a shell command on one specific SSH endpoint. Use this for cross-server inspection and coordination. REQUIRED: endpoint AND command are both mandatory on every call — there is no default server, so you must always pass an explicit endpoint selector (full key, host/IP, user@host, host:port, or unique note prefix); omitting endpoint fails validation with 'must have required properties endpoint'.",
     promptSnippet: "Run a command on a named SSH endpoint",
     promptGuidelines: [
       "Identify the endpoint by its full key, host/IP, user@host, host:port, or a unique key/host/note prefix.",
@@ -2551,7 +2325,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       pty: Type.Optional(Type.Boolean({ default: true, description: "[Optional] Allocate a remote pseudo-terminal; gives real Ctrl+C (SIGINT to the process group) on abort. Set false for plain pipe exec (no CRLF/ANSI noise, weaker Ctrl+C). Defaults to true." })),
     }),
     async execute(_id, params, signal, update, ctx) {
-      const state = await ensureConnected(ctx, params.endpoint, false);
+      const state = await ensureConnected(ctx, params.endpoint);
       if (signal?.aborted) throw new Error("Command aborted");
       const timeoutSeconds = parseRemoteTimeout(params.timeout ?? configuredRemoteTimeout(cacheId(state)));
       const displayLines = parseDisplayLines(params.displayLines ?? configuredDisplayLines());
@@ -2623,7 +2397,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     async execute(_id, params, signal, update, ctx) {
       if (signal?.aborted) throw new Error("Command aborted");
       const states: RemoteState[] = [];
-      for (const job of params.jobs) states.push(await ensureConnected(ctx, job.endpoint, false));
+      for (const job of params.jobs) states.push(await ensureConnected(ctx, job.endpoint));
       const results: Array<{ endpoint: string; ok: boolean; output?: string; error?: string }> = new Array(params.jobs.length);
       const started = new Set<number>();
       // Option B: per-job rolling tail buffer (last lines) fed by execRemote's onData,
@@ -2757,7 +2531,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         localAbs,
         resolveRemotePath(state, params.remotePath),
         {
-          overwrite: params.overwrite ?? "always",
+          overwrite: (params.overwrite ?? "always") as OverwriteMode,
           concurrency: params.concurrency ?? 16,
           chunkSize: params.chunkSize ?? 32768,
           recursive: params.recursive ?? true,
@@ -2794,7 +2568,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       chunkSize: Type.Optional(Type.Integer({ minimum: 1024, maximum: 1048576, default: 32768, description: "SFTP chunk size in bytes" })),
     }),
     async execute(_id, params, signal, onUpdate, ctx) {
-      const state = await ensureConnected(ctx, params.endpoint, false);
+      const state = await ensureConnected(ctx, params.endpoint);
       const remoteSource = resolveRemotePath(state, params.remotePath);
       const localTarget = resolveLocalPath(params.localPath);
       const progress = new TxProgress(onUpdate, "ssh_remote_get");
@@ -2806,7 +2580,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         remoteSource,
         localTarget,
         {
-          overwrite: params.overwrite ?? "always",
+          overwrite: (params.overwrite ?? "always") as OverwriteMode,
           concurrency: params.concurrency ?? 16,
           chunkSize: params.chunkSize ?? 32768,
           recursive: params.recursive ?? true,
@@ -2846,7 +2620,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       parallel: Type.Optional(Type.Integer({ minimum: 1, maximum: 16, default: 2, description: "Max target servers relayed concurrently (fan-out)" })),
     }),
     async execute(_id, params, signal, onUpdate, ctx) {
-      const srcState = await ensureConnected(ctx, params.source, false);
+      const srcState = await ensureConnected(ctx, params.source);
       const dstStates = await resolveTargetStates(ctx, params.target, params.targets);
       if (!dstStates.length) throw new Error("No target endpoints resolved");
       const srcPath = resolveRemotePath(srcState, params.sourcePath);
@@ -2860,10 +2634,10 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         state,
         resolveRemotePath(state, params.targetPath),
         {
-          overwrite: params.overwrite ?? "always",
+          overwrite: (params.overwrite ?? "always") as OverwriteMode,
           concurrency: params.concurrency ?? 16,
           chunkSize: params.chunkSize ?? 32768,
-          via: params.via ?? "stream",
+          via: (params.via ?? "stream") as "stream" | "stage",
           recursive: params.recursive ?? true,
         },
         progress,
@@ -2907,22 +2681,19 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "ssh_remote_control",
     label: "SSH Remote Control",
-    description: "Connect and retain multiple SSH endpoints, select the default endpoint, explicitly enable or disable transparent remote routing, inspect all live connections, change endpoint state, decode a saved endpoint password, or disconnect one/all endpoints. Connections never change built-in tool routing by themselves.",
-    promptSnippet: "Control the multi-server SSH pool, endpoint selection, passwords, and explicit local/remote routing",
+    description: "Manage the multi-server SSH connection pool: connect endpoints, inspect configured/live connections, change an endpoint's working directory or note, forward ports, decode a saved endpoint password, or disconnect one/all endpoints.",
+    promptSnippet: "Manage the multi-server SSH connection pool, port forwards, and saved passwords",
     promptGuidelines: [
-      "Use ssh_remote_control when the user asks the agent to connect, activate, reconnect, inspect, or disconnect SSH endpoints.",
+      "Use ssh_remote_control when the user asks the agent to connect, reconnect, inspect, or disconnect SSH endpoints.",
       "Use action endpoints to list every configured endpoint (connected or not) before choosing a selector; copy the exact key instead of retyping an address.",
-      "Use ssh_remote_control with action chdir when the user asks to change the remote working directory; do not emulate a persistent directory change with action exec and a one-command cwd.",
+      "Use ssh_remote_control with action chdir and an explicit endpoint when the user asks to change an endpoint's persistent remote working directory.",
       "Use action password to decode a saved endpoint's plaintext password (e.g. for remote sudo -S); treat the decoded value as sensitive and do not log it unless required.",
       `Always set timeout for ssh_remote_control remote exec commands; it defaults to ${DEFAULT_REMOTE_TIMEOUT_SECONDS} seconds when omitted.`,
-      "Connecting or selecting an endpoint never enables remote routing by itself. Use action route with routing remote only when the user explicitly wants built-in tools redirected.",
     ],
     parameters: Type.Object({
-      action: StringEnum(["connect", "activate", "route", "reconnect", "password", "status", "connections", "endpoints", "disconnect", "forget", "forward", "unforward", "exec", "chdir", "note", "local"] as const),
+      action: StringEnum(["connect", "reconnect", "password", "status", "connections", "endpoints", "disconnect", "forget", "forward", "unforward", "exec", "chdir", "note"] as const),
       command: Type.Optional(Type.String({ description: "SSH command for connect, such as ssh root@host -p 22; optionally selects the endpoint for note" })),
       endpoint: Type.Optional(Type.String({ description: ENDPOINT_SELECTOR_DESCRIPTION })),
-      activate: Type.Optional(Type.Boolean({ description: "For connect: select this endpoint as the default target; defaults to false and never changes tool routing" })),
-      routing: Type.Optional(StringEnum(["local", "remote"] as const, { description: "Required for route: choose where built-in read/write/edit/bash tools run" })),
       all: Type.Optional(Type.Boolean({ description: "For disconnect: apply to all live endpoints; for forget: disconnect all and delete all saved passwords" })),
       note: Type.Optional(Type.String({ description: "Endpoint note for the note action; omit or use an empty string to clear it" })),
       cwd: Type.Optional(Type.String({ description: "Remote working directory; required for chdir, and a one-command override for exec" })),
@@ -2935,9 +2706,9 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       if (params.action === "status" || params.action === "connections") {
         const mappings = [...forwardServers.keys()].sort((a, b) => a - b);
         const pool = connectionSnapshot();
-        const rows = pool.map((entry) => `${entry.selected ? "*" : " "} ${entry.endpoint}  cwd=${entry.cwd}${entry.passwordSaved ? "  password=saved" : ""}`);
-        const text = `${connections.size} SSH connection(s); tool routing: ${remote && routeRemoteTools ? `remote via ${cacheId(remote)}` : "local"}${mappings.length ? `; forwarded local ports: ${mappings.join(", ")}` : ""}\n${rows.join("\n") || "No live SSH connections"}`;
-        return { content: [{ type: "text", text }], details: { connected: connections.size > 0, connectionCount: connections.size, connections: pool, selectedEndpoint: remote ? cacheId(remote) : undefined, cwd: remote?.cwd, toolRouting: remote && routeRemoteTools ? "remote" : "local", configPath: REMOTE_CONFIG_FILE, credentialsPath: CREDENTIALS_FILE, credentialBackend: persistentCredentials.label, credentialBackends: persistentCredentials.backends, forwardedPorts: mappings } };
+        const rows = pool.map((entry) => `- ${entry.endpoint}  cwd=${entry.cwd}${entry.passwordSaved ? "  password=saved" : ""}`);
+        const text = `${connections.size} SSH connection(s)${mappings.length ? `; forwarded local ports: ${mappings.join(", ")}` : ""}\n${rows.join("\n") || "No live SSH connections"}`;
+        return { content: [{ type: "text", text }], details: { connected: connections.size > 0, connectionCount: connections.size, connections: pool, configPath: REMOTE_CONFIG_FILE, credentialsPath: CREDENTIALS_FILE, credentialBackend: persistentCredentials.label, credentialBackends: persistentCredentials.backends, forwardedPorts: mappings } };
       }
       if (params.action === "endpoints") {
         const config = loadRemoteConfig();
@@ -2948,7 +2719,6 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
           const flags = [
             live ? "connected" : "configured",
             live ? `cwd=${live.cwd}` : saved?.remoteCwd ? `cwd=${saved.remoteCwd}` : undefined,
-            key === config.activeEndpoint ? "active" : undefined,
             persistentCredentials.has(key) ? "password=saved" : undefined,
           ].filter(Boolean).join("; ");
           return `- ${key}  (${flags})`;
@@ -2956,7 +2726,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         const text = keys.length
           ? `Configured endpoints (${keys.length}); pass one of these exact keys as the endpoint argument:\n${rows.join("\n")}`
           : "No endpoints are configured yet; use action=connect with an ssh command first.";
-        return { content: [{ type: "text", text }], details: { endpointCount: keys.length, endpoints: keys, connected: connections.size > 0, connectionCount: connections.size, selectedEndpoint: remote ? cacheId(remote) : undefined, toolRouting: remote && routeRemoteTools ? "remote" : "local", configPath: REMOTE_CONFIG_FILE } };
+        return { content: [{ type: "text", text }], details: { endpointCount: keys.length, endpoints: keys, connected: connections.size > 0, connectionCount: connections.size, configPath: REMOTE_CONFIG_FILE } };
       }
       if (params.action === "disconnect" || params.action === "forget") {
         const forget = params.action === "forget";
@@ -2975,39 +2745,10 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         const endpointKey = disconnectEndpoint(ctx, params.endpoint, forget);
         return { content: [{ type: "text", text: `Disconnected ${endpointKey}.` }], details: { connected: connections.size > 0, endpoint: endpointKey, connectionCount: connections.size, connections: connectionSnapshot() } };
       }
-      if (params.action === "local") {
-        routeRemoteTools = false;
-        status(ctx);
-        return { content: [{ type: "text", text: `Built-in tools now run locally; ${connections.size} SSH connection(s) remain available.` }], details: { connected: connections.size > 0, toolRouting: "local" } };
-      }
-      if (params.action === "route") {
-        if (!params.routing) throw new Error("routing is required for route: local or remote");
-        if (params.routing === "local") {
-          routeRemoteTools = false;
-          status(ctx);
-          return { content: [{ type: "text", text: `Built-in tools now run locally; ${connections.size} SSH connection(s) remain available.` }], details: { connectionCount: connections.size, connections: connectionSnapshot(), toolRouting: "local" } };
-        }
-        const state = await ensureConnected(ctx, params.endpoint, true);
-        remote = state;
-        routeRemoteTools = true;
-        credentialCache.resume = { command: state.command, cwd: state.cwd };
-        saveEndpointConfig(state.command, { remoteCwd: state.cwd }, true);
-        status(ctx);
-        return { content: [{ type: "text", text: `Built-in tools now route to ${cacheId(state)}:${state.cwd}.` }], details: { connectionCount: connections.size, connections: connectionSnapshot(), selectedEndpoint: cacheId(state), toolRouting: "remote" } };
-      }
-      if (params.action === "activate") {
-        const state = await ensureConnected(ctx, params.endpoint, false);
-        remote = state;
-        credentialCache.resume = { command: state.command, cwd: state.cwd };
-        lastCommand = state.command;
-        saveEndpointConfig(state.command, { remoteCwd: state.cwd }, true);
-        status(ctx);
-        return { content: [{ type: "text", text: `Selected SSH endpoint: ${endpointDisplayLabel(state)}:${state.cwd}; built-in tools remain ${routeRemoteTools ? "remote-routed" : "local"}.` }], details: { connected: true, connectionCount: connections.size, connections: connectionSnapshot(), selectedEndpoint: cacheId(state), cwd: state.cwd, toolRouting: routeRemoteTools ? "remote" : "local" } };
-      }
       if (params.action === "reconnect") {
-        const endpointKey = params.endpoint ? resolveEndpointKey(params.endpoint) : remote ? cacheId(remote) : resolveEndpointKey(undefined);
+        const endpointKey = resolveEndpointKey(params.endpoint, false);
         const state = await reconnectEndpoint(endpointKey);
-        return { content: [{ type: "text", text: `Reconnected: ${endpointDisplayLabel(state)}:${state.cwd}` }], details: { connected: true, cwd: state.cwd } };
+        return { content: [{ type: "text", text: `Reconnected: ${endpointDisplayLabel(state)}:${state.cwd}` }], details: { connected: true, endpoint: cacheId(state), cwd: state.cwd } };
       }
       if (params.action === "password") {
         if (!persistentCredentials.available) {
@@ -3020,33 +2761,37 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         };
       }
       if (params.action === "unforward") {
-        await stopForwards();
-        return { content: [{ type: "text", text: "Closed all extension-managed SSH port forwards." }], details: { forwardedPorts: [] } };
+        const endpointKey = params.endpoint ? resolveEndpointKey(params.endpoint, false) : undefined;
+        await stopForwards(endpointKey);
+        status(ctx);
+        return {
+          content: [{ type: "text", text: endpointKey ? `Closed SSH port forwards for ${endpointKey}.` : "Closed all extension-managed SSH port forwards." }],
+          details: { forwardedPorts: [...forwardServers.keys()].sort((a, b) => a - b) },
+        };
       }
       if (params.action === "forward") {
-        const state = await ensureConnected(ctx);
+        const state = await ensureConnected(ctx, params.endpoint);
         const values = params.forwards?.trim().split(/\s+/).filter(Boolean) ?? configuredForwards(state.command);
         if (!values.length) throw new Error(`No port mappings configured in ${REMOTE_CONFIG_FILE}`);
         const specs = values.map(parseForwardSpec);
         for (const spec of specs) await startForward(state, spec);
-        routeRemoteTools = false;
         if (currentCtx) status(currentCtx);
         const ports = specs.map((spec) => spec.localPort);
-        return { content: [{ type: "text", text: `Forwarded local ports: ${ports.join(", ")}; tools remain local.` }], details: { toolRouting: "local", forwardedPorts: ports } };
+        return { content: [{ type: "text", text: `Forwarded local ports (${cacheId(state)}): ${ports.join(", ")}.` }], details: { endpoint: cacheId(state), forwardedPorts: ports } };
       }
       if (params.action === "chdir") {
-        const state = await ensureConnected(ctx, params.endpoint, params.endpoint === undefined);
+        const state = await ensureConnected(ctx, params.endpoint);
         if (!params.cwd) throw new Error("cwd is required for chdir");
         const resolved = await changeRemoteCwd(params.cwd, ctx, state);
         return { content: [{ type: "text", text: `Remote working directory (${cacheId(state)}): ${resolved}` }], details: { connected: true, endpoint: cacheId(state), cwd: resolved } };
       }
       if (params.action === "note") {
         const selectedKey = params.endpoint ? resolveEndpointKey(params.endpoint) : undefined;
-        const command = params.command || (selectedKey ? loadRemoteConfig().endpoints?.[selectedKey]?.sshCommand : undefined) || lastCommand || activeSshCommand();
-        if (!command) throw new Error("No SSH endpoint configured; connect or select an endpoint first");
+        const command = params.command || (selectedKey ? loadRemoteConfig().endpoints?.[selectedKey]?.sshCommand : undefined) || singleConfiguredCommand() || lastCommand;
+        if (!command) throw new Error("No SSH endpoint configured; pass endpoint or command");
         const note = params.note?.trim() || undefined;
         saveEndpointConfig(command, { note });
-        if (remote && cacheId(remote) === cacheId(parseSshCommand(command)) && currentCtx) status(currentCtx);
+        if (currentCtx) status(currentCtx);
         const label = parseSshCommand(command).label;
         return {
           content: [{ type: "text", text: note ? `SSH remote note updated (${label}).` : `SSH remote note cleared (${label}).` }],
@@ -3054,12 +2799,12 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         };
       }
       if (params.action === "exec") {
-        const state = await ensureConnected(ctx, params.endpoint, params.endpoint === undefined);
+        const state = await ensureConnected(ctx, params.endpoint);
         if (!params.remoteCommand) throw new Error("remoteCommand is required for exec");
         const cdTarget = params.cwd === undefined ? standaloneCdTarget(params.remoteCommand) : undefined;
         if (cdTarget !== undefined) {
           const resolved = await changeRemoteCwd(cdTarget, ctx, state);
-          return { content: [{ type: "text", text: resolved }], details: { connected: true, cwd: resolved } };
+          return { content: [{ type: "text", text: resolved }], details: { connected: true, endpoint: cacheId(state), cwd: resolved } };
         }
         const displayLines = parseDisplayLines(params.displayLines ?? configuredDisplayLines());
         const timeoutSeconds = parseRemoteTimeout(params.timeout ?? configuredRemoteTimeout(cacheId(state)));
@@ -3075,6 +2820,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
           details: {
             action: "exec",
             connected: true,
+            endpoint: cacheId(state),
             cwd: state.cwd,
             displayLines,
             output: formatted.content,
@@ -3083,11 +2829,11 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
           },
         };
       }
-      const command = params.command || (params.endpoint ? loadRemoteConfig().endpoints?.[resolveEndpointKey(params.endpoint)]?.sshCommand : undefined) || lastCommand || activeSshCommand();
+      const command = params.command || (params.endpoint ? loadRemoteConfig().endpoints?.[resolveEndpointKey(params.endpoint)]?.sshCommand : undefined) || singleConfiguredCommand() || lastCommand;
       if (!command) throw new Error(`No SSH endpoint configured. Set ${REMOTE_CONFIG_FILE} or pass command.`);
-      const state = await connectInteractive(command, ctx, params.cwd ?? configuredCwd(command), params.activate === true);
+      const state = await connectInteractive(command, ctx, params.cwd ?? configuredCwd(command));
       if (!state) throw new Error(lastConnectionError || "SSH remote connection was cancelled or failed");
-      return { content: [{ type: "text", text: `Connected: ${endpointDisplayLabel(state)}:${state.cwd}; ${connections.size} connection(s) live; built-in tools: ${routeRemoteTools ? `remote via ${remote ? cacheId(remote) : "none"}` : "local"}.` }], details: { connected: true, connectionCount: connections.size, connections: connectionSnapshot(), selectedEndpoint: remote ? cacheId(remote) : undefined, cwd: state.cwd, toolRouting: routeRemoteTools ? "remote" : "local", configPath: REMOTE_CONFIG_FILE } };
+      return { content: [{ type: "text", text: `Connected: ${endpointDisplayLabel(state)}:${state.cwd}; ${connections.size} connection(s) live.` }], details: { connected: true, endpoint: cacheId(state), connectionCount: connections.size, connections: connectionSnapshot(), cwd: state.cwd, configPath: REMOTE_CONFIG_FILE } };
     },
     renderResult(result, { expanded }, theme) {
       return renderRemoteControlResult(result, expanded, theme);
@@ -3095,16 +2841,14 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
   });
 
   pi.registerCommand("remote", {
-    description: "Manage a multi-server SSH pool: /remote ssh ... | use ENDPOINT | on | off | connections | disconnect [ENDPOINT|--all] | config | exec | cd",
+    description: "Manage the multi-server SSH pool: /remote ssh ... | connections | disconnect [ENDPOINT|--all] | config | exec | cd",
     handler: async (args, ctx) => {
       const input = args.trim().replace(/^\/?remote(?:\s+|$)/i, "").trim();
       const action = input.toLowerCase();
       if (action === "config") {
         const config = loadRemoteConfig();
-        const rows = Object.entries(config.endpoints ?? {}).map(([key, endpoint]) => {
-          const active = key === config.activeEndpoint ? "*" : " ";
-          return `${active} ${key}\n    SSH: ${endpoint.sshCommand}\n    cwd: ${endpoint.remoteCwd || FALLBACK_REMOTE_CWD}\n    forward: ${endpoint.forwards?.join(", ") || "none"}\n    password: ${persistentCredentials.backendFor(key) ? `saved with ${persistentCredentials.backendFor(key)}` : "not saved"}`;
-        });
+        const rows = Object.entries(config.endpoints ?? {}).map(([key, endpoint]) =>
+          `- ${key}\n    SSH: ${endpoint.sshCommand}\n    cwd: ${endpoint.remoteCwd || FALLBACK_REMOTE_CWD}\n    forward: ${endpoint.forwards?.join(", ") || "none"}\n    password: ${persistentCredentials.backendFor(key) ? `saved with ${persistentCredentials.backendFor(key)}` : "not saved"}`);
         ctx.ui.notify(`SSH remote configuration: ${REMOTE_CONFIG_FILE}\nDisplay lines: ${configuredDisplayLines(config)}\n${rows.join("\n") || "No saved endpoints"}`, "info");
         return;
       }
@@ -3113,37 +2857,19 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         const command = `ssh ${sshArguments}`;
         try { parseSshCommand(command); }
         catch (error) { ctx.ui.notify((error as Error).message, "error"); return; }
-        saveEndpointConfig(command, {}, false);
+        saveEndpointConfig(command, {});
         lastCommand = command;
-        await connectInteractive(command, ctx, undefined, false);
-        return;
-      }
-      if (/^(?:config\s+)?use\s+/i.test(input)) {
-        const requested = input.replace(/^(?:config\s+)?use\s+/i, "").trim();
-        try {
-          const key = resolveEndpointKey(requested);
-          const config = loadRemoteConfig();
-          const command = config.endpoints?.[key]?.sshCommand;
-          if (!command) throw new Error(`Endpoint has no SSH command: ${key}`);
-          const state = connections.get(key) ?? await connectInteractive(command, ctx, configuredCwd(command), false);
-          if (!state) return;
-          remote = state;
-          credentialCache.resume = { command: state.command, cwd: state.cwd };
-          saveRemoteConfig({ ...config, activeEndpoint: key });
-          lastCommand = command;
-          status(ctx);
-          ctx.ui.notify(`Selected SSH endpoint: ${key}:${state.cwd}; built-in tools remain ${routeRemoteTools ? "remote-routed" : "local"}`, "info");
-        } catch (error) { ctx.ui.notify((error as Error).message, "error"); }
+        await connectInteractive(command, ctx);
         return;
       }
       if (/^config\s+note(?:\s+|$)/i.test(input)) {
         const value = input.replace(/^config\s+note\s*/i, "").trim();
         if (!value) { ctx.ui.notify("Use /remote config note TEXT or /remote config note --clear", "error"); return; }
-        const command = lastCommand || activeSshCommand();
-        if (!command) { ctx.ui.notify("Configure an SSH endpoint first", "error"); return; }
+        const command = singleConfiguredCommand() || lastCommand;
+        if (!command) { ctx.ui.notify("Configure or connect an SSH endpoint first", "error"); return; }
         const note = value.toLowerCase() === "--clear" ? undefined : value;
         saveEndpointConfig(command, { note });
-        if (remote && cacheId(remote) === cacheId(parseSshCommand(command))) status(ctx);
+        status(ctx);
         ctx.ui.notify(note ? `SSH remote note updated (${parseSshCommand(command).label})` : `SSH remote note cleared (${parseSshCommand(command).label})`, "info");
         return;
       }
@@ -3157,8 +2883,8 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       }
       if (/^config\s+cwd\s+/i.test(input)) {
         const remoteCwd = input.replace(/^config\s+cwd\s+/i, "").trim();
-        const command = lastCommand || activeSshCommand();
-        if (!command) { ctx.ui.notify("Configure an SSH endpoint first", "error"); return; }
+        const command = singleConfiguredCommand() || lastCommand;
+        if (!command) { ctx.ui.notify("Configure or connect an SSH endpoint first", "error"); return; }
         saveEndpointConfig(command, { remoteCwd });
         ctx.ui.notify(`Default SSH remote directory updated (${parseSshCommand(command).label}): ${remoteCwd}`, "info");
         return;
@@ -3167,8 +2893,8 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         const forwards = input.replace(/^config\s+forward\s*/i, "").trim().split(/\s+/).filter(Boolean);
         try { forwards.forEach(parseForwardSpec); }
         catch (error) { ctx.ui.notify((error as Error).message, "error"); return; }
-        const command = lastCommand || activeSshCommand();
-        if (!command) { ctx.ui.notify("Configure an SSH endpoint first", "error"); return; }
+        const command = singleConfiguredCommand() || lastCommand;
+        if (!command) { ctx.ui.notify("Configure or connect an SSH endpoint first", "error"); return; }
         saveEndpointConfig(command, { forwards });
         ctx.ui.notify(`SSH remote port-forward configuration updated (${parseSshCommand(command).label}): ${forwards.join(", ") || "none"}`, "info");
         return;
@@ -3181,20 +2907,21 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
           if (!values.length) throw new Error("No port forwards configured; use /remote config forward LOCAL_PORT:REMOTE_HOST:REMOTE_PORT");
           const specs = values.map(parseForwardSpec);
           for (const spec of specs) await startForward(state, spec);
-          routeRemoteTools = false;
           status(ctx);
-          ctx.ui.notify(`SSH remote port forwarding started; tools remain local in ${localCwd}: ${specs.map((spec) => `127.0.0.1:${spec.localPort}`).join(", ")}`, "info");
+          ctx.ui.notify(`SSH port forwarding started (${cacheId(state)}): ${specs.map((spec) => `127.0.0.1:${spec.localPort}`).join(", ")}`, "info");
         } catch (error) { ctx.ui.notify(`SSH remote port forwarding failed: ${(error as Error).message}`, "error"); }
         return;
       }
       if (action === "unforward") {
         await stopForwards();
+        status(ctx);
         ctx.ui.notify("Closed all extension-managed SSH remote port forwards", "info");
         return;
       }
       if (/^exec\s+/i.test(input)) {
         try {
-          const state = await ensureConnected(ctx);
+          const endpointKey = resolveEndpointKey(undefined, true);
+          const state = connections.get(endpointKey)!;
           let execInput = input.replace(/^exec\s+/i, "").trim();
           let displayLines = configuredDisplayLines();
           let timeoutSeconds = DEFAULT_REMOTE_TIMEOUT_SECONDS;
@@ -3205,7 +2932,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
             else timeoutSeconds = parseRemoteTimeout(option[2]);
             execInput = option[3]!;
           }
-          const output = (await withReconnect((client) => execRemote(
+          const output = (await withReconnectFor(endpointKey, (client) => execRemote(
             client,
             `cd -- ${quote(state.cwd)} && ${execInput}`,
             false,
@@ -3219,24 +2946,6 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
           const fullOutput = formatted.fullOutputPath ? `\n[Full output: ${formatted.fullOutputPath}]` : "";
           ctx.ui.notify(`${preview}${omitted}${fullOutput}`, "info");
         } catch (error) { ctx.ui.notify(`SSH remote command failed: ${(error as Error).message}`, "error"); }
-        return;
-      }
-      if (["off", "local", "exit"].includes(action)) {
-        routeRemoteTools = false;
-        status(ctx);
-        ctx.ui.notify(`Built-in tools now run locally; ${connections.size} SSH connection(s) remain available`, "info");
-        return;
-      }
-      if (["on", "remote"].includes(action)) {
-        try {
-          const state = await ensureConnected(ctx, undefined, true);
-          remote = state;
-          routeRemoteTools = true;
-          credentialCache.resume = { command: state.command, cwd: state.cwd };
-          saveEndpointConfig(state.command, { remoteCwd: state.cwd }, true);
-          status(ctx);
-          ctx.ui.notify(`Built-in tools now route to ${cacheId(state)}:${state.cwd}`, "info");
-        } catch (error) { ctx.ui.notify((error as Error).message, "error"); }
         return;
       }
       if (/^disconnect(?:\s+|$)/i.test(input) || /^forget(?:\s+|$)/i.test(input)) {
@@ -3260,13 +2969,16 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         return;
       }
       if (["status", "connections"].includes(action)) {
-        const rows = [...connections.entries()].map(([key, state]) => `${remote && cacheId(remote) === key ? "*" : " "} ${key}  cwd=${state.cwd}`);
-        ctx.ui.notify(`${connections.size} SSH connection(s); tools: ${remote && routeRemoteTools ? `remote via ${cacheId(remote)}` : "local"}\n${rows.join("\n") || "No live SSH connections"}`, "info");
+        const rows = [...connections.entries()].map(([key, state]) => `- ${key}  cwd=${state.cwd}`);
+        ctx.ui.notify(`${connections.size} SSH connection(s)\n${rows.join("\n") || "No live SSH connections"}`, "info");
         return;
       }
-      if (["reload", "reconnect"].includes(action)) {
-        try { await reconnectRemote(); }
-        catch (error) { ctx.ui.notify(`SSH remote reconnection failed: ${(error as Error).message}`, "error"); }
+      if (/^(?:reload|reconnect)(?:\s+|$)/i.test(input)) {
+        const selector = input.replace(/^(?:reload|reconnect)\s*/i, "").trim() || undefined;
+        try {
+          const endpointKey = resolveEndpointKey(selector, !selector && connections.size > 0);
+          await reconnectEndpoint(endpointKey);
+        } catch (error) { ctx.ui.notify(`SSH remote reconnection failed: ${(error as Error).message}`, "error"); }
         return;
       }
       if (/^password(?:\s+|$)/i.test(input)) {
@@ -3279,11 +2991,11 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
         return;
       }
       if (/^cd(?:\s+|$)/i.test(input)) {
-        if (!remote) { ctx.ui.notify("Connect to SSH remote first", "error"); return; }
-        const requested = input.replace(/^cd\s*/i, "").trim() || FALLBACK_REMOTE_CWD;
         try {
-          const resolved = await changeRemoteCwd(requested, ctx);
-          ctx.ui.notify(`SSH remote path: ${resolved}`, "info");
+          const endpointKey = resolveEndpointKey(undefined, true);
+          const requested = input.replace(/^cd\s*/i, "").trim() || FALLBACK_REMOTE_CWD;
+          const resolved = await changeRemoteCwd(requested, ctx, connections.get(endpointKey)!);
+          ctx.ui.notify(`SSH remote path (${endpointKey}): ${resolved}`, "info");
         } catch (error) { ctx.ui.notify(`Failed to change SSH remote path: ${(error as Error).message}`, "error"); }
         return;
       }
@@ -3318,25 +3030,34 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     resetUiDialogQueue();
     ensureMultiServerToolsActive();
     status(ctx);
-    if (event.reason === "reload" && credentialCache.resume) {
-      try { await reconnectRemote(); }
-      catch (error) { ctx.ui.notify(`SSH remote automatic login after reload failed: ${(error as Error).message}`, "error"); }
+    if (event.reason === "reload" && credentialCache.resumeCommands?.length) {
+      const commands = [...credentialCache.resumeCommands];
+      credentialCache.resumeCommands = undefined;
+      await Promise.allSettled(commands.map(async (command) => {
+        try {
+          await reconnectEndpoint(cacheId(parseSshCommand(command)));
+        } catch (error) {
+          ctx.ui.notify(`SSH automatic login after reload failed (${command}): ${(error as Error).message}`, "error");
+        }
+      }));
     }
   });
   pi.on("session_shutdown", (event) => {
     // Any dialog still open dies with the session; never keep the queue waiting on it.
     resetUiDialogQueue();
     const previous = [...connections.values()];
+    if (event.reason === "reload") {
+      credentialCache.resumeCommands = previous.map((state) => state.command);
+    } else {
+      credentialCache.resumeCommands = undefined;
+    }
     connections.clear();
     reconnectPromises.clear();
     // A connect parked on a discarded prompt must not block the endpoint forever.
     pendingConnects.clear();
     connectingLabels.clear();
-    remote = null;
-    routeRemoteTools = false;
     void stopForwards();
     for (const state of previous) state.client.end();
-    if (event.reason !== "reload") credentialCache.resume = undefined;
   });
   pi.on("before_agent_start", (event) => {
     const config = loadRemoteConfig();
@@ -3350,11 +3071,8 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       return `\n- ${key}${flags ? ` (${flags})` : ""}`;
     });
     const more = keys.length > known.length ? `\n- ...and ${keys.length - known.length} more` : "";
-    const routing = remote && routeRemoteTools
-      ? `Current working directory: ${remote.cwd} (via active SSH ${endpointDisplayLabel(remote)}). Built-in read, write, edit, and bash tools run on this active server; the user's \`!\`/\`!!\` commands always run locally on ${localCwd}.`
-      : `Current working directory: ${localCwd}. Built-in tools and the user's \`!\` commands run locally.`;
-    const systemPrompt = event.systemPrompt.replace(`Current working directory: ${localCwd}`, routing)
-      + `\n\nSSH endpoints (exact keys; use one of these strings as the endpoint argument):${known.join("")}${more}\nCall ssh_remote_control action=endpoints if you need the current list again. Use ssh_remote_read, ssh_remote_write, ssh_remote_edit, ssh_remote_exec, or ssh_remote_batch with an explicit endpoint to operate on any configured server without switching the active workspace; a not-yet-connected endpoint is connected on demand. Prefer copying the exact key (including the username and port) instead of retyping an address. Use ssh_remote_control action activate to switch transparent built-in tool routing. Transfer files with ssh_remote_put (local→server), ssh_remote_get (server→local), or ssh_remote_transfer (server→server; relayed through this machine). Each accepts a single endpoint or a targets list for fan-out, handles directories recursively, and streams progress. When a remote step needs a password (remote sudo -S, another service, a jump host) and no prompt is available, decode the saved one for an endpoint with ssh_remote_password — treat the output as sensitive.`;
+    const systemPrompt = event.systemPrompt
+      + `\n\nSSH endpoints (exact keys; pass one as the endpoint argument):${known.join("")}${more}\nCall ssh_remote_control action=endpoints if you need the current list again. Built-in read, write, edit, and bash tools always run locally; use ssh_remote_read, ssh_remote_write, ssh_remote_edit, ssh_remote_exec, or ssh_remote_batch with an explicit endpoint to operate on any server in the pool (an unconnected endpoint connects on demand). Prefer copying the exact key (including username and port) instead of retyping an address. Transfer files with ssh_remote_put (local→server), ssh_remote_get (server→local), or ssh_remote_transfer (server→server; relayed through this machine). Each accepts a single endpoint or a targets list for fan-out, handles directories recursively, and streams progress. When a remote step needs a password (remote sudo -S, another service, a jump host) and no prompt is available, decode the saved one for an endpoint with ssh_remote_password — treat the output as sensitive.`;
     return { systemPrompt };
   });
 }

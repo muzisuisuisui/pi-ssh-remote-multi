@@ -26,26 +26,19 @@ ssh_remote_control  action=connect
    endpoint/command: "ssh user@host -p 22"
 ```
 
-查看连接池(会返回 connectionCount / connections / selectedEndpoint /
-toolRouting / configPath / credentialsPath):
+查看连接池(会返回 connectionCount / connections / configPath / credentialsPath):
 ```
 ssh_remote_control  action=status
 ```
 
-切换"选中端点"(只改默认目标,不改工具路由):
+列出所有已配置端点(含未连接端点):
 ```
-ssh_remote_control  action=activate   endpoint=<完整key 或 前缀或 note>
-```
-
-开启 / 关闭内置工具(read/write/bash)到选中端点的路由:
-```
-ssh_remote_control  action=route   routing=remote   # 内置工具切到远程
-ssh_remote_control  action=route   routing=local    # 回到本地(连接仍保留)
+ssh_remote_control  action=endpoints
 ```
 
-断开(可指定端点,省略断开活动端点；`--all` 断开全部):
+断开(可指定端点；`all: true` 断开全部):
 ```
-ssh_remote_control  action=disconnect   endpoint=<key>|all
+ssh_remote_control  action=disconnect   endpoint=<key>
 ```
 
 ## 端点识别与歧义处理(必须先做)
@@ -137,13 +130,12 @@ recursive(默认 true);远端路径可用 `/...` 或 `~/...`,相对路径相对�
 ## 注意事项
 
 - **记住用户只给片段时先查已配置端点,禁止全网搜 IP**(见"端点识别"章节)。
-- 连接/激活本身**不改变**内置工具的路由;只有 `route routing=remote` 才把
-  read/write/bash 切到远程
+- 内置 `read/write/edit/bash` 始终运行在本机；远程操作统一通过 `ssh_remote_*` 工具并传入 `endpoint` 参数从连接池选择目标服务器（未连接的端点会按需自动连接）。
 - 需要密码的端点,密码加密持久化(Windows DPAPI、macOS Keychain、Linux libsecret,无可用密钥环时
   回退到 AES-256-GCM 密钥文件):首次输入后,后续会话自动连接;`ssh_remote_password` 在 Linux/macOS 上同样可用
+- 支持读取 `~/.ssh/config`（`Host`、`HostName`、`User`、`Port`、`IdentityFile`、`IdentitiesOnly`、`IdentityAgent`、`ProxyJump`）、`-i <key>`、`-J <jump>` / `-o ProxyJump=...` 以及默认私钥 `~/.ssh/{id_ed25519,id_ecdsa,id_rsa}` 发现
 - 远程命令默认 600 秒超时(`ssh-remote-config.json` 可用 `defaultTimeout` / 每端点 `timeout` 覆盖,
   单次调用也可传 `timeout` 参数);输出超大时会折叠,完整输出保存到临时文件
 - exec/batch 默认带 PTY:输出实时流式推给 CLI;执行中按 Esc 会向远端进程组发 SIGINT
   (等价 Ctrl+C,进程树一并清理,关闭的是 exec channel 不影响连接,后续命令可直接再跑);
   若显式传 `pty: false` 则与普通管道一样,按 Esc 只 SIGINT shell 会话、后台子进程可能残留
-- 只支持 SSH 直连及 `-p` / `-l` 参数;不读 `~/.ssh/config` 的 IdentityFile/ProxyJump

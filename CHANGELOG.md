@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0
+
+- **同步上游 `pi-ssh-remote`（至 0.1.16）核心能力**：
+  - 转发工具执行上下文 `ctx`：向 `ssh_remote_read`/`write`/`edit` 的远端文件操作回调透传第 5 个参数 `ctx`，修复受保护目录或扩展上下文相关行为。
+  - 新增 `src/ssh/{config,connection,auth}.ts` 与 `src/shell.ts`，支持 `~/.ssh/config`（`Host`、`HostName`、`User`、`Port`、`IdentityFile`、`IdentitiesOnly`、`IdentityAgent`、`ProxyJump`）、`-i <key>`、`-J <jump>` / `-o ProxyJump=...` 与默认私钥发现（`~/.ssh/{id_ed25519,id_ecdsa,id_rsa}`），并与多服务器连接池、私钥密码内存缓存及持久化凭据库整合。
+  - 新增离线测试 `test/ssh-config.ts`。
+- **精简连接池模型（移除选中端点与内置工具透明路由）**：
+  - 内置 `read`、`write`、`edit`、`bash` 始终运行在本地；所有远程操作统一通过 `ssh_remote_*` 工具并显式传入 `endpoint` 参数从连接池中选择目标服务器。
+  - 移除 `ssh_remote_control` 的 `activate` / `route` / `local` action 与 `activate` / `routing` 参数，以及 `/remote use`、`/remote on`、`/remote off`、`/remote local`、`/remote remote`、`/remote exit`。
+  - 多端点场景下未传 `endpoint` 会明确要求指定目标（仅单端点时可省略）；`/reload` 自动重连连接池中的所有活跃端点，端口转发按 `endpointKey` 独立清理。
+
 ## 0.7.3
 
 - 修复 `ssh_remote_put`（以及 `get`/`transfer`）偶尔永久卡住：

@@ -10,9 +10,9 @@ pi-ssh-remote 中文说明文档，重点介绍它面向 Pi Agent 的设计、�
 
 `pi-ssh-remote-multi` 基于 `pi-ssh-remote 0.1.4` 扩展，是一个专门面向 Pi Agent 的多服务器 SSH 远程开发插件。
 
-本版本保留透明远程工作区，同时增加多连接池。连接第二台服务器时，第一台不会断开。连接和选择 endpoint 不会自动改变工具路由：内置 `read`、`write`、`edit`、`bash` 默认保持本地，只有显式执行 `/remote on` 后才整体路由到当前选中的服务器。Agent 可以通过 `ssh_remote_read`、`ssh_remote_write`、`ssh_remote_edit`、`ssh_remote_exec` 和 `ssh_remote_batch` 操作任意已连接服务器。
+本版本专注于多连接池：同一会话可同时保持多台 SSH 连接，连接第二台不会断开第一台。内置 `read`、`write`、`edit`、`bash` 始终运行在本地，Agent 通过 `ssh_remote_read`、`ssh_remote_write`、`ssh_remote_edit`、`ssh_remote_exec` 和 `ssh_remote_batch` 显式传入 `endpoint` 参数从连接池选择目标服务器。
 
-它不只是帮你打开一个远程终端。Agent 可以使用 endpoint-aware 工具直接在服务器上查看文件、分析日志、修改代码和运行任务；需要把整个工作区临时切到远端时，再用 `/remote on` 显式开启透明路由。
+它不只是帮你打开一个远程终端，还支持 `~/.ssh/config`、私钥（`-i` / 默认密钥）与 `ProxyJump`（`-J`），让 Agent 直接在指定服务器上查看文件、分析日志、修改代码和并行运行任务。
 
 例如，你可以直接对 Pi 说：
 
@@ -120,19 +120,7 @@ pi install ./pi-ssh-remote-multi-0.2.4.tgz
 /remote status
 ```
 
-连接成功后，跨服务器工具可以立即操作远端，内置文件和 Shell 工具仍保持本地。需要让内置工具整体操作当前选中的远程工作区时执行：
-
-```text
-/remote on
-```
-
-此时内置工具才会操作远程 `/srv/project`。
-
-需要返回本地时执行：
-
-```text
-/remote off
-```
+连接成功后，跨服务器工具（`ssh_remote_*`）即可通过 `endpoint` 参数操作该服务器，内置文件和 Shell 工具始终保持本地。
 
 ## 常见用法
 
@@ -175,15 +163,14 @@ pi install ./pi-ssh-remote-multi-0.2.4.tgz
 /remote config cwd /opt/service
 ```
 
-查看并切换服务器：
+查看连接池：
 
 ```text
 /remote config
 /remote connections
-/remote use root@10.0.0.21:22
 ```
 
-两台服务器会同时保持连接，`/remote use` 只改变默认选中的 endpoint，不会关闭上一台，也不会把本地工具自动切到远程。Agent 工具中的 endpoint 可以使用完整 key、纯 IP/主机名、`user@host`、`host:port`，也可以使用这些值或服务器备注的唯一前缀。精确匹配优先于前缀匹配。
+两台服务器会同时保持连接，Agent 工具只需通过 `endpoint` 参数即可选择任意一台。`endpoint` 可以使用完整 key、纯 IP/主机名、`user@host`、`host:port`，也可以使用这些值或服务器备注的唯一前缀。精确匹配优先于前缀匹配。
 
 你可以直接让 Agent 并行查看“8xH100 训练机”和“预发布 API”的磁盘、内存和进程状态。此类任务会使用 `ssh_remote_batch`，其中一台失败不会取消其他任务。
 
@@ -226,27 +213,24 @@ Pi 会通过插件提供的 `ssh_remote_control` 工具完成这些操作。
 
 | 命令 | 作用 |
 |---|---|
-| `/remote ssh USER@HOST -p PORT` | 保存并连接服务器，不自动改变工具路由 |
-| `/remote` | 连接当前选中的服务器，或提示输入 SSH 地址 |
+| `/remote ssh USER@HOST -p PORT` | 保存并连接服务器，加入连接池 |
+| `/remote` | 连接唯一已配置服务器，或提示输入 SSH 命令 |
 | `/remote config` | 查看已保存的服务器和配置 |
 | `/remote connections` | 查看当前保持的全部 SSH 连接 |
-| `/remote use USER@HOST:PORT` | 选择默认服务器，不断开其他连接、不自动改变路由 |
-| `/remote on` | 把内置 `read/write/edit/bash` 显式路由到当前选中的服务器 |
-| `/remote config note TEXT` | 给当前服务器添加或修改备注（仅用于选择器匹配，不再显示） |
-| `/remote config note --clear` | 清除当前服务器备注 |
+| `/remote config note TEXT` | 给服务器添加或修改备注（仅用于选择器匹配，不再显示） |
+| `/remote config note --clear` | 清除服务器备注 |
 | `/remote config cwd PATH` | 设置默认远程工作目录 |
-| `/remote cd PATH` | 切换当前远程目录并保存 |
+| `/remote cd PATH` | 切换唯一已连接服务器的远程目录并保存 |
 | `/remote config forward MAPPING...` | 保存端口转发配置，例如 `7860:127.0.0.1:7860` |
-| `/remote forward [MAPPING...]` | 启动端口转发，并让 Pi 工具留在本地 |
+| `/remote forward [MAPPING...]` | 启动端口转发 |
 | `/remote unforward` | 停止插件创建的端口转发 |
-| `/remote exec COMMAND` | 在当前远程目录执行一次命令 |
+| `/remote exec COMMAND` | 在唯一已连接服务器的当前目录执行一次命令 |
 | `/remote exec --timeout 60 COMMAND` | 单独设置本次命令的超时时间 |
 | `/remote exec --lines 20 COMMAND` | 单独设置本次折叠显示的行数 |
 | `/remote config display-lines 10` | 设置默认折叠显示行数 |
 | `/remote status` | 查看当前连接和工作目录 |
-| `/remote reload` | 重新连接当前服务器 |
-| `/remote off` | 让内置工具返回本地，SSH 连接继续保持 |
-| `/remote disconnect [ENDPOINT]` | 断开指定服务器；省略时断开活动服务器 |
+| `/remote reload [ENDPOINT]` | 重新连接指定（或唯一）服务器 |
+| `/remote disconnect [ENDPOINT]` | 断开指定（或唯一）服务器 |
 | `/remote disconnect --all` | 断开全部服务器 |
 | `/remote forget [ENDPOINT]` | 必要时断开服务器，并删除对应的持久密码 |
 | `/remote forget --all` | 断开全部服务器并删除全部持久密码 |
@@ -255,7 +239,7 @@ Pi 会通过插件提供的 `ssh_remote_control` 工具完成这些操作。
 
 | 工具 | 作用 |
 |---|---|
-| `ssh_remote_control` | 连接、选择、显式切换路由、断开、重连和查看连接池 |
+| `ssh_remote_control` | 连接、重连、断开、端口转发、解码密码和查看连接池 |
 | `ssh_remote_read` | 从指定 endpoint 读取文件 |
 | `ssh_remote_write` | 向指定 endpoint 写入完整文件 |
 | `ssh_remote_edit` | 在指定 endpoint 应用精确文本替换 |

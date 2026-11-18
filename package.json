@@ -1,6 +1,6 @@
 {
   "name": "pi-ssh-remote-multi",
-  "version": "0.7.3",
+  "version": "0.8.0",
   "description": "Persistent multi-server SSH workspaces for Pi.",
   "type": "module",
   "author": "Yutong Bian and contributors",
@@ -14,11 +14,13 @@
   ],
   "scripts": {
     "check": "tsc --noEmit",
-    "test": "npm run check && node --import tsx test/endpoint-selector.ts && node --import tsx test/credentials.ts && node --import tsx test/password-prompt.ts && node --import tsx test/transfer-guard.ts",
+    "test": "npm run check && node --import tsx test/endpoint-selector.ts && node --import tsx test/ssh-config.ts && node --import tsx test/credentials.ts && node --import tsx test/password-prompt.ts && node --import tsx test/transfer-guard.ts",
     "pack:check": "npm run check && npm pack --dry-run"
   },
   "files": [
     "index.ts",
+    "src",
+    "skills",
     "CHANGELOG.md",
     "README.md",
     "README.zh-CN.md",
@@ -33,6 +35,7 @@
   },
   "homepage": "https://github.com/petrichor20211/pi-ssh-remote#readme",
   "dependencies": {
+    "ssh-config": "^5.3.0",
     "ssh2": "^1.17.0"
   },
   "peerDependencies": {
