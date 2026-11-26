@@ -822,18 +822,38 @@ function renderRemoteControlResult(result: any, expanded: boolean, theme: any): 
     return new Text(`${output}${warning ? `\n${theme.fg("warning", `[${warning}]`)}` : ""}`, 0, 0);
   }
 
+  let cachedWidth: number | undefined;
+  let cachedColors: unknown;
+  let cachedLines: string[] | undefined;
+  let textComponent: Text | undefined;
+
   return {
     render(width: number) {
-      const styled = output.split("\n").map((line: string) => theme.fg("toolOutput", line)).join("\n");
-      const visualLines = new Text(styled, 0, 0).render(width);
+      const colors = theme?.colors;
+      if (cachedLines && cachedWidth === width && cachedColors === colors) {
+        return cachedLines;
+      }
+      if (!textComponent || cachedColors !== colors) {
+        const styled = output.split("\n").map((line: string) => theme.fg("toolOutput", line)).join("\n");
+        textComponent = new Text(styled, 0, 0);
+      }
+      const visualLines = textComponent.render(width);
       const shown = visualLines.slice(-displayLines);
       const skipped = visualLines.length - shown.length;
       const hint = skipped > 0
         ? [theme.fg("muted", `... (${skipped} earlier lines, ${keyHint("app.tools.expand", "to expand")})`)]
         : [];
-      return [...hint, ...shown, ...(warning ? [theme.fg("warning", `[${warning}]`)] : [])];
+      cachedWidth = width;
+      cachedColors = colors;
+      cachedLines = [...hint, ...shown, ...(warning ? [theme.fg("warning", `[${warning}]`)] : [])];
+      return cachedLines;
     },
-    invalidate() {},
+    invalidate() {
+      cachedWidth = undefined;
+      cachedColors = undefined;
+      cachedLines = undefined;
+      textComponent = undefined;
+    },
   };
 }
 
