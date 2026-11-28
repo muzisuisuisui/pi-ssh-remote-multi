@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import ssh2, { type ClientChannel, type ParsedKey } from "ssh2";
+import type { Duplex } from "node:stream";
+import ssh2, { type ParsedKey } from "ssh2";
 import { cacheId, type ParsedSsh } from "./config.ts";
 import { connect, usableSshAgentPath, type SshAuthentication, type SshClient } from "./connection.ts";
 
@@ -61,7 +62,7 @@ export interface HopPasswordStore {
 export interface AuthenticateHopOptions {
   hop: ParsedSsh;
   fingerprint: string;
-  socket: () => Promise<ClientChannel | undefined>;
+  socket: () => Promise<Duplex | undefined>;
   keyPassphrases: Map<string, string>;
   passwordStore: HopPasswordStore;
   promptPassphrase?: (message: string) => Promise<string | null>;
@@ -83,13 +84,16 @@ async function privateKeyAuthentication(
   keyPassphrases: Map<string, string>,
   promptPassphrase: ((message: string) => Promise<string | null>) | undefined,
   exclusive: boolean,
-): Promise<SshAuthentication> {
+  beforePassphrasePrompt?: () => Promise<SshClient | undefined>,
+): Promise<{ auth?: SshAuthentication; client?: SshClient }> {
   const passphraseKey = `${cacheId(hop)}|${keyPath}`;
   const keyData = readPrivateKeyFile(keyPath);
   let passphrase = keyPassphrases.get(passphraseKey);
   let privateKey = parsePrivateKey(keyData, passphrase);
   if (privateKey instanceof Error && isPassphraseError(privateKey)) {
     if (passphrase) keyPassphrases.delete(passphraseKey);
+    const earlyClient = await beforePassphrasePrompt?.();
+    if (earlyClient) return { client: earlyClient };
     if (!promptPassphrase) {
       throw new Error(`SSH private key ${keyPath} requires its passphrase again; reconnect interactively`);
     }
@@ -107,14 +111,16 @@ async function privateKeyAuthentication(
   if (privateKey instanceof Error) {
     throw new Error(`Invalid SSH private key ${keyPath}: ${privateKey.message}`);
   }
-  return { privateKey: keyData, ...(passphrase ? { passphrase } : {}) };
+  return { auth: { privateKey: keyData, ...(passphrase ? { passphrase } : {}) } };
 }
 
 export async function authenticateHop(options: AuthenticateHopOptions): Promise<SshClient> {
   const { hop, fingerprint, socket, keyPassphrases, passwordStore, promptPassphrase, promptPassword, onPersistenceWarning } = options;
 
   let lastError: Error = new Error(`No usable SSH credentials for ${hop.label}`);
+  let triedConnect = false;
   const attempt = async (authentication: SshAuthentication): Promise<SshClient | undefined> => {
+    triedConnect = true;
     try {
       return await connect(hop, authentication, fingerprint, await socket());
     } catch (error) {
@@ -127,8 +133,8 @@ export async function authenticateHop(options: AuthenticateHopOptions): Promise<
 
   // Explicit `-i` remains exclusive: never silently fall back to agent, default keys, or password.
   if (hop.identityFile) {
-    const auth = await privateKeyAuthentication(hop, hop.identityFile, keyPassphrases, promptPassphrase, true);
-    return connect(hop, auth, fingerprint, await socket());
+    const { auth } = await privateKeyAuthentication(hop, hop.identityFile, keyPassphrases, promptPassphrase, true);
+    return connect(hop, auth!, fingerprint, await socket());
   }
 
   // 1. Probed SSH agent.
@@ -143,9 +149,16 @@ export async function authenticateHop(options: AuthenticateHopOptions): Promise<
   // 2. Configured IdentityFile(s) or default keys (~/.ssh/id_ed25519, id_ecdsa, id_rsa).
   for (const keyPath of hop.identityFiles ?? []) {
     if (!existsSync(keyPath)) continue;
-    let auth: SshAuthentication;
+    let resolved: { auth?: SshAuthentication; client?: SshClient };
     try {
-      auth = await privateKeyAuthentication(hop, keyPath, keyPassphrases, promptPassphrase, false);
+      resolved = await privateKeyAuthentication(
+        hop,
+        keyPath,
+        keyPassphrases,
+        promptPassphrase,
+        false,
+        () => (!triedConnect ? attempt({}) : Promise.resolve(undefined)),
+      );
     } catch (error) {
       if (error instanceof CancelledPassphraseError) {
         lastError = error;
@@ -155,7 +168,8 @@ export async function authenticateHop(options: AuthenticateHopOptions): Promise<
       if (code === "ENOENT" || code === "EACCES") continue;
       throw error;
     }
-    const client = await attempt(auth);
+    if (resolved.client) return resolved.client;
+    const client = await attempt(resolved.auth!);
     if (client) return client;
   }
 
@@ -168,7 +182,13 @@ export async function authenticateHop(options: AuthenticateHopOptions): Promise<
     passwordStore.delete(hop);
   }
 
-  // 4. Interactive password prompt.
+  // 4. SSH "none" authentication (e.g., token-in-username jump hosts) when no earlier attempt ran.
+  if (!triedConnect) {
+    const client = await attempt({});
+    if (client) return client;
+  }
+
+  // 5. Interactive password prompt.
   if (!promptPassword) throw lastError;
   const entered = await promptPassword(hop.label, hadSavedPassword ? "saved password rejected" : "no saved password");
   if (!entered) {

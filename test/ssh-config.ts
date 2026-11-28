@@ -32,8 +32,17 @@ try {
     "  ProxyJump bastion",
     "  IdentitiesOnly yes",
     "",
-    "Host bad-match",
-    "  ProxyCommand nc %h %p",
+    "Host proxy-box",
+    "  HostName 203.0.113.10",
+    "  Port 2234",
+    "  ProxyCommand ncat --proxy proxy.example.com:8080 %h %p",
+    "",
+    "Host proxy-none",
+    "  HostName 10.0.0.20",
+    "  ProxyCommand none",
+    "",
+    "Host bad-canon",
+    "  CanonicalizeHostname yes",
     "",
   ].join("\n"));
 
@@ -44,6 +53,7 @@ try {
   check("plain ssh resolves host/port/user", plain.host === "10.1.2.3" && plain.port === 222 && plain.username === "root");
   check("plain ssh populates default keys", plain.identityFiles?.length === 3 && plain.identityFiles[0] === join(tempHome, ".ssh", "id_ed25519"));
   check("plain ssh keeps agent when IdentitiesOnly is unset", plain.agent === "/tmp/agent.sock");
+  check("plain ssh is not ephemeral", !plain.ephemeral);
 
   // 2. Explicit -i is exclusive and clears agent
   const withKey = parseSshCommand("ssh -i ~/.ssh/custom_ed25519 ubuntu@10.1.2.4", { homeDir: tempHome, env });
@@ -62,14 +72,20 @@ try {
   check("cacheId uses resolved user@host:port", cacheId(alias) === "deploy@192.168.10.50:2200");
   check("IdentitiesOnly disables agent", alias.agent === undefined);
   check("ProxyJump resolves jump hop from config", alias.jumps?.length === 1 && alias.jumps[0]!.host === "10.0.0.10" && alias.jumps[0]!.port === 2222 && alias.jumps[0]!.username === "jumpuser");
+  check("static config ProxyJump stays persistent (not ephemeral)", !alias.ephemeral);
   check("jump hop resolves its own IdentityFile", alias.jumps?.[0]?.identityFiles?.[0] === join(tempHome, ".ssh", "bastion_key"));
 
   // 5. CLI -J and -o ProxyJump=
   const cliJump = parseSshCommand("ssh -J alice@1.2.3.4:2201,bob@5.6.7.8 root@9.9.9.9", { homeDir: tempHome, env });
   check("-J parses multi-hop jumps in order", cliJump.jumps?.length === 2 && cliJump.jumps[0]!.username === "alice" && cliJump.jumps[1]!.host === "5.6.7.8");
+  check("-J marks command as ephemeral (session-only)", cliJump.ephemeral === true);
 
   const optJump = parseSshCommand("ssh -o ProxyJump=bastion deploy@10.20.30.40", { homeDir: tempHome, env });
   check("-o ProxyJump= resolves jump alias", optJump.jumps?.length === 1 && optJump.jumps[0]!.host === "10.0.0.10");
+  check("-o ProxyJump= marks command as ephemeral (session-only)", optJump.ephemeral === true);
+
+  const optJumpNone = parseSshCommand("ssh -o ProxyJump=none deploy@10.20.30.40", { homeDir: tempHome, env });
+  check("-o ProxyJump=none is not ephemeral", !optJumpNone.ephemeral);
 
   // 6. Cyclic ProxyJump rejected
   let cyclicRejected = false;
@@ -77,16 +93,53 @@ try {
   catch (error) { cyclicRejected = /Cyclic SSH ProxyJump/i.test((error as Error).message); }
   check("cyclic ProxyJump is rejected", cyclicRejected);
 
-  // 7. Unsupported ProxyCommand rejected
-  let proxyCmdRejected = false;
-  try { parseSshCommand("ssh bad-match", { homeDir: tempHome, env }); }
-  catch (error) { proxyCmdRejected = /proxycommand/i.test((error as Error).message); }
-  check("unsupported ProxyCommand is rejected", proxyCmdRejected);
+  // 7. ProxyCommand config, CLI -o ProxyCommand=, and colon-in-username -J jump hop
+  const proxyCfg = parseSshCommand("ssh jump_user:token123@proxy-box", { homeDir: tempHome, env });
+  check(
+    "ProxyCommand resolves and expands %h/%p from config",
+    proxyCfg.proxyCommand === "ncat --proxy proxy.example.com:8080 203.0.113.10 2234",
+    String(proxyCfg.proxyCommand),
+  );
+  const proxyNone = parseSshCommand("ssh proxy-none", { homeDir: tempHome, env });
+  check("ProxyCommand none disables proxyCommand", proxyNone.proxyCommand === undefined);
+
+  const cliProxyCmd = parseSshCommand(
+    'ssh -o "ProxyCommand=nc --proxy 127.0.0.1:8080 %h %p" root@198.51.100.20',
+    { homeDir: tempHome, env },
+  );
+  check(
+    "-o ProxyCommand= expands %h and %p",
+    cliProxyCmd.proxyCommand === "nc --proxy 127.0.0.1:8080 198.51.100.20 22",
+    String(cliProxyCmd.proxyCommand),
+  );
+
+  const tokenJump = parseSshCommand(
+    "ssh -J user_abc123:token_xyz789@203.0.113.10:2234 root@198.51.100.20",
+    { homeDir: tempHome, env },
+  );
+  check(
+    "-J preserves colon token username on jump hop",
+    tokenJump.jumps?.length === 1 && tokenJump.jumps[0]!.username === "user_abc123:token_xyz789" && tokenJump.jumps[0]!.port === 2234,
+  );
+
+  const configJumpProxy = parseSshCommand(
+    "ssh -J jump_user:token123@proxy-box root@198.51.100.20",
+    { homeDir: tempHome, env },
+  );
+  check(
+    "-J jump hop inherits ProxyCommand from ssh config",
+    configJumpProxy.jumps?.[0]?.proxyCommand === "ncat --proxy proxy.example.com:8080 203.0.113.10 2234",
+  );
+
+  let canonRejected = false;
+  try { parseSshCommand("ssh bad-canon", { homeDir: tempHome, env }); }
+  catch (error) { canonRejected = /canonicalizehostname/i.test((error as Error).message); }
+  check("unsupported CanonicalizeHostname is rejected", canonRejected);
 
   // 8. Endpoint selector normalization & alias matching
   check(
     "normalizeEndpointSelector strips -i / -J / -o flags",
-    normalizeEndpointSelector("ssh -i ~/.ssh/k -J jump -o ProxyJump=b root@10.0.0.5") === "root@10.0.0.5",
+    normalizeEndpointSelector('ssh -i ~/.ssh/k -J jump -o "ProxyCommand=nc %h %p" root@10.0.0.5') === "root@10.0.0.5",
   );
   const aliasMatched = endpointSelectorMatches(
     ["deploy@192.168.10.50:2200"],

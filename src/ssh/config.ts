@@ -11,7 +11,9 @@ export interface ParsedSsh {
   identityFile?: string;
   identityFiles?: string[];
   agent?: string;
+  proxyCommand?: string;
   jumps?: ParsedSsh[];
+  ephemeral?: boolean;
   label: string;
   command: string;
 }
@@ -25,7 +27,7 @@ function isHomeRelativePath(filePath: string): boolean {
   return filePath === "~" || filePath.startsWith("~/") || filePath.startsWith("~\\");
 }
 
-// Resolve the supported SSH config subset without executing Match/ProxyCommand
+// Resolve the supported SSH config subset without executing Match
 // or requiring an OpenSSH binary. The same resolver is used for every hop.
 function loadSshConfig(homeDir: string): SSHConfig {
   const path = join(homeDir, ".ssh", "config");
@@ -49,7 +51,7 @@ function sshHostOptions(config: SSHConfig, alias: string): Record<string, string
   // the parser's Match exec or hostname-canonicalization subprocesses.
   const options = applicable.compute(alias, { ignoreCase: true, matchExec: false });
   if (options.include !== undefined) throw new Error(`SSH config include is not supported for ${alias}`);
-  for (const option of ["proxycommand", "canonicalizehostname"]) {
+  for (const option of ["canonicalizehostname"]) {
     const value = options[option];
     if (value !== undefined && value !== "none" && value !== "no") {
       throw new Error(`SSH config ${option} is not supported for ${alias}`);
@@ -58,12 +60,16 @@ function sshHostOptions(config: SSHConfig, alias: string): Record<string, string
   return options;
 }
 
-function expandSshPath(filePath: string, tokens: Record<string, string>, homeDir: string): string {
-  const expanded = filePath.replace(/%./g, (token) => {
+function expandSshTokens(text: string, tokens: Record<string, string>): string {
+  return text.replace(/%./g, (token) => {
     const value = tokens[token[1]!];
     if (value === undefined) throw new Error(`Unsupported SSH config token ${token}`);
     return value;
   });
+}
+
+function expandSshPath(filePath: string, tokens: Record<string, string>, homeDir: string): string {
+  const expanded = expandSshTokens(filePath, tokens);
   if (expanded === "~") return homeDir;
   if (isHomeRelativePath(expanded)) return join(homeDir, expanded.slice(2));
   if (expanded.startsWith("~")) throw new Error(`Unsupported SSH home path: ${expanded}`);
@@ -74,7 +80,7 @@ function resolveSshHost(
   config: SSHConfig,
   alias: string,
   command: string,
-  overrides: { port?: number; username?: string; identityFile?: string; proxyJump?: string } = {},
+  overrides: { port?: number; username?: string; identityFile?: string; proxyJump?: string; proxyCommand?: string; ephemeral?: boolean } = {},
   ancestors: string[] = [],
   runtime: { homeDir: string; env: NodeJS.ProcessEnv },
 ): ParsedSsh {
@@ -97,6 +103,14 @@ function resolveSshHost(
     : identityAgent && identityAgent !== "SSH_AUTH_SOCK"
       ? expandSshPath(String(identityAgent), tokens, runtime.homeDir)
       : runtime.env.SSH_AUTH_SOCK;
+  const rawProxyCommand = overrides.proxyCommand ?? (options.proxycommand === undefined ? undefined : String(options.proxycommand));
+  const trimmedProxyCommand = rawProxyCommand?.trim();
+  if (trimmedProxyCommand !== undefined && trimmedProxyCommand === "") {
+    throw new Error(`Invalid SSH ProxyCommand for ${alias}`);
+  }
+  const proxyCommand = trimmedProxyCommand && trimmedProxyCommand.toLowerCase() !== "none"
+    ? expandSshTokens(trimmedProxyCommand, tokens)
+    : undefined;
   const proxyJump = overrides.proxyJump ?? options.proxyjump;
   const jumps = proxyJump && proxyJump !== "none" ? String(proxyJump).split(",").flatMap((value) => {
     const match = value.trim().match(/^(?:([^@\s,]+)@)?(\[[^\]\s]+\]|[^:@\s,]+)(?::(\d+))?$/);
@@ -110,7 +124,8 @@ function resolveSshHost(
   return {
     host, port, username, command, label: `${username}@${host}:${port}`,
     ...(overrides.identityFile ? { identityFile: identityFiles[0] } : {}),
-    identityFiles, ...(agent ? { agent } : {}), ...(jumps.length ? { jumps } : {}),
+    identityFiles, ...(agent ? { agent } : {}), ...(proxyCommand ? { proxyCommand } : {}), ...(jumps.length ? { jumps } : {}),
+    ...(overrides.ephemeral ? { ephemeral: true } : {}),
   };
 }
 
@@ -122,6 +137,7 @@ export function parseSshCommand(command: string, parseOptions?: ParseSshOptions)
   let identityFile: string | undefined;
   let target: string | undefined;
   let proxyJump: string | undefined;
+  let proxyCommand: string | undefined;
   for (let i = 1; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === "-p") { port = Number(args[++i]); continue; }
@@ -145,16 +161,23 @@ export function parseSshCommand(command: string, parseOptions?: ParseSshOptions)
     if (arg.startsWith("-J") || arg.startsWith("-o")) {
       let value = arg.length === 2 ? args[++i] : arg.slice(2);
       if (arg.startsWith("-o")) {
-        const option = value?.match(/^ProxyJump(?:=|\s+)(.+)$/i);
-        if (!option) throw new Error("Only -o ProxyJump=... is supported");
-        value = option[1];
+        const jumpOption = value?.match(/^ProxyJump(?:=|\s+)(.+)$/i);
+        const cmdOption = value?.match(/^ProxyCommand(?:=|\s+)(.+)$/i);
+        if (cmdOption) {
+          if (proxyCommand !== undefined) throw new Error("Specify one ProxyCommand");
+          proxyCommand = cmdOption[1]!.trim();
+          if (!proxyCommand) throw new Error("SSH option -o ProxyCommand requires a command");
+          continue;
+        }
+        if (!jumpOption) throw new Error("Only -o ProxyJump=... and -o ProxyCommand=... are supported");
+        value = jumpOption[1];
       }
       if (!value || value.startsWith("-")) throw new Error("SSH option -J requires a jump host");
       if (proxyJump !== undefined) throw new Error("Specify one ProxyJump list; separate multiple jump hosts with commas");
       proxyJump = value;
       continue;
     }
-    if (arg.startsWith("-")) throw new Error(`Unsupported SSH option ${arg}; only -p, -l, -i, -J, and -o ProxyJump=... are supported`);
+    if (arg.startsWith("-")) throw new Error(`Unsupported SSH option ${arg}; only -p, -l, -i, -J, -o ProxyJump=..., and -o ProxyCommand=... are supported`);
     if (!target) target = arg;
     else throw new Error("Unexpected extra argument in SSH command");
   }
@@ -168,7 +191,8 @@ export function parseSshCommand(command: string, parseOptions?: ParseSshOptions)
   if (!host || username === "") throw new Error("Invalid SSH username or host");
   const homeDir = parseOptions?.homeDir ?? homedir();
   const env = parseOptions?.env ?? process.env;
-  return resolveSshHost(loadSshConfig(homeDir), host, command, { port, username, identityFile, proxyJump }, [], { homeDir, env });
+  const ephemeral = Boolean(proxyJump && proxyJump !== "none");
+  return resolveSshHost(loadSshConfig(homeDir), host, command, { port, username, identityFile, proxyJump, proxyCommand, ephemeral }, [], { homeDir, env });
 }
 
 export function cacheId(config: Pick<ParsedSsh, "host" | "port" | "username">): string {

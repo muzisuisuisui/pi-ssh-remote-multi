@@ -14,7 +14,7 @@
   ],
   "scripts": {
     "check": "tsc --noEmit",
-    "test": "npm run check && node --import tsx test/endpoint-selector.ts && node --import tsx test/ssh-config.ts && node --import tsx test/credentials.ts && node --import tsx test/password-prompt.ts && node --import tsx test/transfer-guard.ts",
+    "test": "npm run check && node --import tsx test/endpoint-selector.ts && node --import tsx test/ssh-config.ts && node --import tsx test/proxy-none-auth.ts && node --import tsx test/credentials.ts && node --import tsx test/password-prompt.ts && node --import tsx test/transfer-guard.ts",
     "pack:check": "npm run check && npm pack --dry-run"
   },
   "files": [

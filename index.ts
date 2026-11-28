@@ -53,10 +53,10 @@ import {
 import { CURSOR_MARKER, Key, Text, matchesKey, truncateToWidth, type Component, type Focusable } from "@earendil-works/pi-tui";
 import { quote, shellWords } from "./src/shell.ts";
 import { cacheId, parseSshCommand, type ParsedSsh } from "./src/ssh/config.ts";
-import { jumpSocket, probeFingerprint, probeSshAgent, connect } from "./src/ssh/connection.ts";
+import { jumpSocket, probeFingerprint, probeSshAgent, proxyCommandSocket, connect } from "./src/ssh/connection.ts";
 import { authenticateHop, CancelledAuthError, clearKeyPassphrases, isAuthenticationFailure, type HopPasswordStore } from "./src/ssh/auth.ts";
 
-export { probeFingerprint, probeSshAgent, connect };
+export { probeFingerprint, probeSshAgent, proxyCommandSocket, connect };
 
 interface RemoteState extends ParsedSsh {
   client: Client;
@@ -472,7 +472,9 @@ const ENDPOINT_KEY_RE = /^([^@\s]+)@([^:\s]+):(\d+)$/;
 export function normalizeEndpointSelector(requested: string): string {
   let value = requested.trim().replace(/^[\s"'`]+|[\s"'`]+$/g, "");
   if (/^ssh\s+/i.test(value)) value = value.replace(/^ssh\s+/i, "").trim();
-  const words = value.split(/\s+/);
+  let words: string[];
+  try { words = shellWords(value); }
+  catch { words = value.split(/\s+/); }
   if (words.length > 1) {
     const positional: string[] = [];
     for (let index = 0; index < words.length; index += 1) {
@@ -840,12 +842,15 @@ function renderRemoteControlResult(result: any, expanded: boolean, theme: any): 
       const visualLines = textComponent.render(width);
       const shown = visualLines.slice(-displayLines);
       const skipped = visualLines.length - shown.length;
-      const hint = skipped > 0
-        ? [theme.fg("muted", `... (${skipped} earlier lines, ${keyHint("app.tools.expand", "to expand")})`)]
+      const hintLines = skipped > 0
+        ? new Text(theme.fg("muted", `... (${skipped} earlier lines, ${keyHint("app.tools.expand", "to expand")})`), 0, 0).render(width)
+        : [];
+      const warningLines = warning
+        ? new Text(theme.fg("warning", `[${warning}]`), 0, 0).render(width)
         : [];
       cachedWidth = width;
       cachedColors = colors;
-      cachedLines = [...hint, ...shown, ...(warning ? [theme.fg("warning", `[${warning}]`)] : [])];
+      cachedLines = [...hintLines, ...shown, ...warningLines].map((line) => truncateToWidth(line, width, ""));
       return cachedLines;
     },
     invalidate() {
@@ -1577,6 +1582,8 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
   const connections = new Map<string, RemoteState>();
   const reconnectPromises = new Map<string, Promise<RemoteState>>();
   const forwardServers = new Map<number, { server: Server; endpointKey: string }>();
+  const ephemeralPasswords = new Map<string, string>();
+  const sessionKnownHosts = new Map<string, string>();
   let lastConnectionError: string | undefined;
   let lastCommand = credentialCache.resumeCommands?.[0] ?? singleConfiguredCommand() ?? "";
   const REMOTE_ABSOLUTE_MARKER = "__pi_ssh_remote_absolute__";
@@ -1613,9 +1620,17 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     return path;
   };
 
+  const allEndpointRecords = (config = loadRemoteConfig()): Record<string, RemoteEndpointConfig> => {
+    const records: Record<string, RemoteEndpointConfig> = { ...(config.endpoints ?? {}) };
+    for (const [key, state] of connections.entries()) {
+      if (!records[key]) records[key] = { sshCommand: state.command, remoteCwd: state.cwd };
+    }
+    return records;
+  };
+
   const resolveEndpointKey = (selector?: string, connectedOnly = false): string => {
-    const config = loadRemoteConfig();
-    const keys = connectedOnly ? [...connections.keys()] : Object.keys(config.endpoints ?? {});
+    const records = allEndpointRecords();
+    const keys = connectedOnly ? [...connections.keys()] : Object.keys(records);
     const requested = selector?.trim();
     if (!requested) {
       if (keys.length === 1) return keys[0]!;
@@ -1625,14 +1640,14 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
           : `Multiple SSH endpoints exist (${keys.join(", ")}); specify endpoint explicitly`,
       );
     }
-    const matches = endpointSelectorMatches(keys, config.endpoints ?? {}, requested);
+    const matches = endpointSelectorMatches(keys, records, requested);
     if (matches.length !== 1) {
-      // List every configured endpoint (not only connected ones) so the model can
-      // correct itself on the next call instead of guessing an address again.
+      // List every configured or live endpoint (not only connected ones) so the
+      // model can correct itself on the next call instead of guessing an address again.
       throw new Error(describeEndpointResolutionFailure(
         requested,
-        Object.keys(config.endpoints ?? {}),
-        config.endpoints ?? {},
+        Object.keys(records),
+        records,
         new Set(connections.keys()),
         connectedOnly,
         matches,
@@ -1666,7 +1681,8 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     [...connections.entries()].map(([endpoint, state]) => ({
       endpoint,
       cwd: state.cwd,
-      passwordSaved: persistentCredentials.has(endpoint),
+      passwordSaved: state.ephemeral ? false : persistentCredentials.has(endpoint),
+      ...(state.ephemeral ? { sessionOnly: true } : {}),
     }));
 
   const attachClient = (state: RemoteState) => {
@@ -1691,9 +1707,19 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     delete: (hop) => deleteCachedPassword(hop),
   };
 
-  const connectHopClient = async (parsed: ParsedSsh, ctx?: any): Promise<Client> => {
+  const sessionPasswordStore = (inlinePassword?: string): HopPasswordStore => ({
+    get: async (hop) => inlinePassword ?? ephemeralPasswords.get(cacheId(hop)),
+    set: async (hop, password) => {
+      ephemeralPasswords.set(cacheId(hop), password);
+      return { persisted: false };
+    },
+    delete: (hop) => { ephemeralPasswords.delete(cacheId(hop)); },
+  });
+
+  const connectHopClient = async (parsed: ParsedSsh, ctx?: any, inlinePassword?: string): Promise<Client> => {
     const hops: ParsedSsh[] = [...(parsed.jumps ?? []), parsed];
     const clients: Client[] = [];
+    const ephemeral = Boolean(parsed.ephemeral);
     const closeRoute = () => {
       for (const client of clients.splice(0).reverse()) {
         try { client.end(); } catch {}
@@ -1701,10 +1727,16 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     };
     try {
       let parent: Client | undefined;
-      for (const hop of hops) {
-        const socket = parent ? () => jumpSocket(parent!, hop) : async () => undefined;
+      for (let hopIndex = 0; hopIndex < hops.length; hopIndex++) {
+        const hop = hops[hopIndex]!;
+        const isDestination = hopIndex === hops.length - 1;
+        const socket = parent
+          ? () => jumpSocket(parent!, hop)
+          : hop.proxyCommand
+            ? () => proxyCommandSocket(hop)
+            : async () => undefined;
         const key = `${hop.host}:${hop.port}`;
-        const savedFingerprint = loadKnownHosts()[key];
+        const savedFingerprint = loadKnownHosts()[key] ?? (ephemeral ? sessionKnownHosts.get(key) : undefined);
         let fingerprint = savedFingerprint;
         if (!ctx) {
           if (!fingerprint) throw new Error(`Host ${key} is not trusted; connect interactively with /remote first`);
@@ -1715,35 +1747,48 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
           if (!savedFingerprint) {
             const trusted = await withUiDialog(() => Promise.resolve(ctx.ui.confirm(
               "Trust SSH host",
-              `${hop.label}\nHost key: ${displayFingerprint(probed)}\nTrust and save this key?`,
+              `${hop.label}\nHost key: ${displayFingerprint(probed)}\n${ephemeral ? "Trust for this session only?" : "Trust and save this key?"}`,
             )));
             if (!trusted) throw new CancelledAuthError("The host key was not trusted");
-            saveKnownHost(key, probed);
+            if (ephemeral) sessionKnownHosts.set(key, probed);
+            else saveKnownHost(key, probed);
           } else if (savedFingerprint !== probed) {
             const trusted = await withUiDialog(() => Promise.resolve(ctx.ui.confirm(
               "SSH host key changed",
-              `${hop.label}\nPrevious key: ${displayFingerprint(savedFingerprint)}\nNew key: ${displayFingerprint(probed)}\nVerify the server identity. Update the saved key and continue?`,
+              `${hop.label}\nPrevious key: ${displayFingerprint(savedFingerprint)}\nNew key: ${displayFingerprint(probed)}\nVerify the server identity. ${ephemeral ? "Accept for this session and continue?" : "Update the saved key and continue?"}`,
             )));
             if (!trusted) throw new CancelledAuthError("The changed host key was rejected");
-            saveKnownHost(key, probed);
+            if (ephemeral) sessionKnownHosts.set(key, probed);
+            else saveKnownHost(key, probed);
           }
           fingerprint = probed;
         }
+        const hopStore: HopPasswordStore = ephemeral
+          ? sessionPasswordStore(isDestination ? inlinePassword : undefined)
+          : (isDestination && inlinePassword !== undefined
+            ? {
+                get: async (targetHop) => inlinePassword ?? getCachedPassword(targetHop),
+                set: (targetHop, password) => setCachedPassword(targetHop, password),
+                delete: (targetHop) => deleteCachedPassword(targetHop),
+              }
+            : passwordStore);
         const client = await authenticateHop({
           hop,
           fingerprint: fingerprint!,
           socket,
           keyPassphrases: credentialCache.keyPassphrases,
-          passwordStore,
+          passwordStore: hopStore,
           ...(ctx ? {
             promptPassphrase: (message: string) => askSecretPrompt(ctx, message, "passphrase"),
             promptPassword: (label: string, hint: string) => askPassword(ctx, label, hint),
-            onPersistenceWarning: (error?: string) => {
-              ctx.ui.notify(
-                `SSH connected, but the password could not be saved (${error || "no credential backend available"}); it stays in this Pi process only.`,
-                "warning",
-              );
-            },
+            ...(ephemeral ? {} : {
+              onPersistenceWarning: (error?: string) => {
+                ctx.ui.notify(
+                  `SSH connected, but the password could not be saved (${error || "no credential backend available"}); it stays in this Pi process only.`,
+                  "warning",
+                );
+              },
+            }),
           } : {}),
         });
         clients.push(client);
@@ -1757,8 +1802,8 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     }
   };
 
-  const establish = async (parsed: ParsedSsh, cwd: string, ctx?: any): Promise<RemoteState> => {
-    const client = await connectHopClient(parsed, ctx);
+  const establish = async (parsed: ParsedSsh, cwd: string, ctx?: any, inlinePassword?: string): Promise<RemoteState> => {
+    const client = await connectHopClient(parsed, ctx, inlinePassword);
     try {
       const cdCommand = cwd === FALLBACK_REMOTE_CWD ? "cd -- ~" : `cd -- ${quote(cwd)}`;
       // A short budget: a host that cannot answer `cd` in time is not usable, and
@@ -1776,13 +1821,13 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     }
   };
 
-  async function reconnectEndpoint(endpointKey: string): Promise<RemoteState> {
+  async function reconnectEndpoint(endpointKey: string, overrideCommand?: string): Promise<RemoteState> {
     const pending = reconnectPromises.get(endpointKey);
     if (pending) return pending;
     const current = connections.get(endpointKey);
     const config = loadRemoteConfig();
     const saved = config.endpoints?.[endpointKey];
-    const command = current?.command ?? saved?.sshCommand;
+    const command = current?.command ?? saved?.sshCommand ?? overrideCommand;
     const cwd = current?.cwd ?? saved?.remoteCwd ?? FALLBACK_REMOTE_CWD;
     if (!command) throw new Error(`No SSH endpoint configuration for ${endpointKey}`);
     const parsed = parseSshCommand(command);
@@ -1820,7 +1865,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     const current = connections.get(endpointKey);
     if (current) current.cwd = resolved;
     state.cwd = resolved;
-    saveEndpointConfig(state.command, { remoteCwd: resolved });
+    if (!state.ephemeral) saveEndpointConfig(state.command, { remoteCwd: resolved });
     status(ctx);
     return resolved;
   };
@@ -1844,7 +1889,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
    */
   const pendingConnects = new Map<string, Promise<RemoteState | null>>();
 
-  const connectInteractive = async (command: string, ctx: any, cwd?: string): Promise<RemoteState | null> => {
+  const connectInteractive = async (command: string, ctx: any, cwd?: string, inlinePassword?: string): Promise<RemoteState | null> => {
     let parsed: ParsedSsh;
     try { parsed = parseSshCommand(command); }
     catch (error) {
@@ -1858,35 +1903,45 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     const inFlight = pendingConnects.get(endpointKey);
     if (inFlight) return inFlight;
 
-    const attempt = connectParsed(parsed, command, ctx, cwd)
+    const attempt = connectParsed(parsed, command, ctx, cwd, inlinePassword)
       .finally(() => { if (pendingConnects.get(endpointKey) === attempt) pendingConnects.delete(endpointKey); });
     pendingConnects.set(endpointKey, attempt);
     return attempt;
   };
 
-  const connectParsed = async (parsed: ParsedSsh, command: string, ctx: any, cwd?: string): Promise<RemoteState | null> => {
+  const connectParsed = async (parsed: ParsedSsh, command: string, ctx: any, cwd?: string, inlinePassword?: string): Promise<RemoteState | null> => {
     const endpointKey = cacheId(parsed);
     const existing = connections.get(endpointKey);
     if (existing) {
-      lastCommand = existing.command;
-      status(ctx);
-      ctx.ui.notify(`SSH remote already connected: ${endpointDisplayLabel(existing)}:${existing.cwd}`, "info");
-      return existing;
+      if (parsed.ephemeral && existing.ephemeral && existing.command !== command) {
+        connections.delete(endpointKey);
+        reconnectPromises.delete(endpointKey);
+        void stopForwards(endpointKey);
+        existing.client.end();
+      } else {
+        if (!existing.ephemeral) lastCommand = existing.command;
+        status(ctx);
+        ctx.ui.notify(`SSH remote already connected: ${endpointDisplayLabel(existing)}:${existing.cwd}`, "info");
+        return existing;
+      }
     }
 
     const label = endpointDisplayLabel(parsed);
     connectingLabels.add(label);
     status(ctx);
     try {
-      const next = await establish(parsed, cwd ?? configuredCwd(command), ctx);
+      const next = await establish(parsed, parsed.ephemeral ? (cwd ?? FALLBACK_REMOTE_CWD) : (cwd ?? configuredCwd(command)), ctx, inlinePassword);
       connections.set(endpointKey, next);
-      lastCommand = command;
+      if (!parsed.ephemeral) lastCommand = command;
       lastConnectionError = undefined;
-      saveEndpointConfig(command, { remoteCwd: next.cwd });
-      ctx.ui.notify(`SSH remote connected: ${endpointDisplayLabel(next)}:${next.cwd}`, "info");
+      if (!parsed.ephemeral) saveEndpointConfig(command, { remoteCwd: next.cwd });
+      ctx.ui.notify(`SSH remote connected: ${endpointDisplayLabel(next)}:${next.cwd}${parsed.ephemeral ? " (session-only)" : ""}`, "info");
       return next;
     } catch (error) {
-      if (isAuthenticationFailure(error)) deleteCachedPassword(parsed);
+      if (isAuthenticationFailure(error)) {
+        if (parsed.ephemeral) ephemeralPasswords.delete(endpointKey);
+        else deleteCachedPassword(parsed);
+      }
       lastConnectionError = (error as Error).message;
       if (!(error instanceof CancelledAuthError)) {
         ctx.ui.notify(`SSH remote connection failed: ${lastConnectionError}`, "error");
@@ -1953,7 +2008,8 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     const previous = connections.get(endpointKey)!;
     connections.delete(endpointKey);
     reconnectPromises.delete(endpointKey);
-    if (forgetPassword) deleteCachedPassword(previous);
+    ephemeralPasswords.delete(endpointKey);
+    if (forgetPassword && !previous.ephemeral) deleteCachedPassword(previous);
     void stopForwards(endpointKey);
     previous.client.end();
     status(ctx);
@@ -1964,9 +2020,10 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     const states = [...connections.values()];
     connections.clear();
     reconnectPromises.clear();
+    ephemeralPasswords.clear();
     void stopForwards();
     for (const state of states) {
-      if (forgetPasswords) deleteCachedPassword(state);
+      if (forgetPasswords && !state.ephemeral) deleteCachedPassword(state);
       state.client.end();
     }
     status(ctx);
@@ -2086,6 +2143,8 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
    */
   const getDecodedPassword = async (selector?: string): Promise<{ endpoint: string; password: string; source: "memory" | "persisted" }> => {
     const endpointKey = resolveEndpointKey(selector, false);
+    const ephemeral = ephemeralPasswords.get(endpointKey);
+    if (ephemeral !== undefined) return { endpoint: endpointKey, password: ephemeral, source: "memory" };
     const memory = credentialCache.passwords.get(endpointKey);
     if (memory !== undefined) return { endpoint: endpointKey, password: memory, source: "memory" };
     const saved = await persistentCredentials.get(endpointKey);
@@ -2705,15 +2764,17 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
     promptSnippet: "Manage the multi-server SSH connection pool, port forwards, and saved passwords",
     promptGuidelines: [
       "Use ssh_remote_control when the user asks the agent to connect, reconnect, inspect, or disconnect SSH endpoints.",
-      "Use action endpoints to list every configured endpoint (connected or not) before choosing a selector; copy the exact key instead of retyping an address.",
-      "Use ssh_remote_control with action chdir and an explicit endpoint when the user asks to change an endpoint's persistent remote working directory.",
+      "When the user gives a full ssh command (especially a jumper command like 'ssh -J ... user@host'), pass it directly in command with action=connect without stripping -J or checking endpoints first; -J/ProxyJump CLI commands create session-only connections that are never written to disk.",
+      "Use action endpoints to list every configured or live session-only endpoint before choosing a selector; copy the exact key instead of retyping an address.",
+      "Use ssh_remote_control with action chdir and an explicit endpoint when the user asks to change an endpoint's remote working directory.",
       "Use action password to decode a saved endpoint's plaintext password (e.g. for remote sudo -S); treat the decoded value as sensitive and do not log it unless required.",
       `Always set timeout for ssh_remote_control remote exec commands; it defaults to ${DEFAULT_REMOTE_TIMEOUT_SECONDS} seconds when omitted.`,
     ],
     parameters: Type.Object({
       action: StringEnum(["connect", "reconnect", "password", "status", "connections", "endpoints", "disconnect", "forget", "forward", "unforward", "exec", "chdir", "note"] as const),
-      command: Type.Optional(Type.String({ description: "SSH command for connect, such as ssh root@host -p 22; optionally selects the endpoint for note" })),
+      command: Type.Optional(Type.String({ description: "SSH command for connect, e.g. 'ssh root@host -p 22' or 'ssh -J jump@jumphost:port user@host' (-J commands stay session-only and are not saved locally); optionally selects the endpoint for note" })),
       endpoint: Type.Optional(Type.String({ description: ENDPOINT_SELECTOR_DESCRIPTION })),
+      password: Type.Optional(Type.String({ description: "Optional one-time password for connect when the user explicitly provided it in chat and no interactive prompt or saved credential is available (for -J jumper connections this stays in memory for the current session only; never log or echo it)" })),
       all: Type.Optional(Type.Boolean({ description: "For disconnect: apply to all live endpoints; for forget: disconnect all and delete all saved passwords" })),
       note: Type.Optional(Type.String({ description: "Endpoint note for the note action; omit or use an empty string to clear it" })),
       cwd: Type.Optional(Type.String({ description: "Remote working directory; required for chdir, and a one-command override for exec" })),
@@ -2726,25 +2787,27 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       if (params.action === "status" || params.action === "connections") {
         const mappings = [...forwardServers.keys()].sort((a, b) => a - b);
         const pool = connectionSnapshot();
-        const rows = pool.map((entry) => `- ${entry.endpoint}  cwd=${entry.cwd}${entry.passwordSaved ? "  password=saved" : ""}`);
+        const rows = pool.map((entry) => `- ${entry.endpoint}  cwd=${entry.cwd}${entry.sessionOnly ? "  session-only" : ""}${entry.passwordSaved ? "  password=saved" : ""}`);
         const text = `${connections.size} SSH connection(s)${mappings.length ? `; forwarded local ports: ${mappings.join(", ")}` : ""}\n${rows.join("\n") || "No live SSH connections"}`;
         return { content: [{ type: "text", text }], details: { connected: connections.size > 0, connectionCount: connections.size, connections: pool, configPath: REMOTE_CONFIG_FILE, credentialsPath: CREDENTIALS_FILE, credentialBackend: persistentCredentials.label, credentialBackends: persistentCredentials.backends, forwardedPorts: mappings } };
       }
       if (params.action === "endpoints") {
         const config = loadRemoteConfig();
-        const keys = Object.keys(config.endpoints ?? {});
+        const records = allEndpointRecords(config);
+        const keys = Object.keys(records);
         const rows = keys.map((key) => {
           const saved = config.endpoints?.[key];
           const live = connections.get(key);
           const flags = [
             live ? "connected" : "configured",
+            live?.ephemeral && !saved ? "session-only" : undefined,
             live ? `cwd=${live.cwd}` : saved?.remoteCwd ? `cwd=${saved.remoteCwd}` : undefined,
-            persistentCredentials.has(key) ? "password=saved" : undefined,
+            !live?.ephemeral && persistentCredentials.has(key) ? "password=saved" : undefined,
           ].filter(Boolean).join("; ");
           return `- ${key}  (${flags})`;
         });
         const text = keys.length
-          ? `Configured endpoints (${keys.length}); pass one of these exact keys as the endpoint argument:\n${rows.join("\n")}`
+          ? `Available endpoints (${keys.length}); pass one of these exact keys as the endpoint argument:\n${rows.join("\n")}`
           : "No endpoints are configured yet; use action=connect with an ssh command first.";
         return { content: [{ type: "text", text }], details: { endpointCount: keys.length, endpoints: keys, connected: connections.size > 0, connectionCount: connections.size, configPath: REMOTE_CONFIG_FILE } };
       }
@@ -2807,8 +2870,15 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       }
       if (params.action === "note") {
         const selectedKey = params.endpoint ? resolveEndpointKey(params.endpoint) : undefined;
-        const command = params.command || (selectedKey ? loadRemoteConfig().endpoints?.[selectedKey]?.sshCommand : undefined) || singleConfiguredCommand() || lastCommand;
+        const savedEntry = selectedKey ? loadRemoteConfig().endpoints?.[selectedKey] : undefined;
+        if (selectedKey && !savedEntry && connections.get(selectedKey)?.ephemeral) {
+          throw new Error(`Endpoint ${selectedKey} is a session-only jumper connection and is not saved locally.`);
+        }
+        const command = params.command || savedEntry?.sshCommand || singleConfiguredCommand() || lastCommand;
         if (!command) throw new Error("No SSH endpoint configured; pass endpoint or command");
+        if (parseSshCommand(command).ephemeral) {
+          throw new Error("Session-only jumper connections (-J / ProxyJump) are not saved to ssh-remote-config.json.");
+        }
         const note = params.note?.trim() || undefined;
         saveEndpointConfig(command, { note });
         if (currentCtx) status(currentCtx);
@@ -2849,11 +2919,30 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
           },
         };
       }
-      const command = params.command || (params.endpoint ? loadRemoteConfig().endpoints?.[resolveEndpointKey(params.endpoint)]?.sshCommand : undefined) || singleConfiguredCommand() || lastCommand;
+      const inlineSshCommand = !params.command && params.endpoint && /^\s*ssh\s+/i.test(params.endpoint)
+        ? params.endpoint.trim()
+        : undefined;
+      const command = params.command || inlineSshCommand || (params.endpoint ? allEndpointRecords()[resolveEndpointKey(params.endpoint)]?.sshCommand : undefined) || singleConfiguredCommand() || lastCommand;
       if (!command) throw new Error(`No SSH endpoint configured. Set ${REMOTE_CONFIG_FILE} or pass command.`);
-      const state = await connectInteractive(command, ctx, params.cwd ?? configuredCwd(command));
+      const parsedPreview = parseSshCommand(command);
+      const initialCwd = parsedPreview.ephemeral ? (params.cwd ?? FALLBACK_REMOTE_CWD) : (params.cwd ?? configuredCwd(command));
+      const state = await connectInteractive(command, ctx, initialCwd, params.password);
       if (!state) throw new Error(lastConnectionError || "SSH remote connection was cancelled or failed");
-      return { content: [{ type: "text", text: `Connected: ${endpointDisplayLabel(state)}:${state.cwd}; ${connections.size} connection(s) live.` }], details: { connected: true, endpoint: cacheId(state), connectionCount: connections.size, connections: connectionSnapshot(), cwd: state.cwd, configPath: REMOTE_CONFIG_FILE } };
+      return {
+        content: [{
+          type: "text",
+          text: `Connected: ${endpointDisplayLabel(state)}:${state.cwd}${state.ephemeral ? " (session-only jumper; not saved locally)" : ""}; ${connections.size} connection(s) live.`,
+        }],
+        details: {
+          connected: true,
+          endpoint: cacheId(state),
+          ...(state.ephemeral ? { sessionOnly: true } : {}),
+          connectionCount: connections.size,
+          connections: connectionSnapshot(),
+          cwd: state.cwd,
+          configPath: REMOTE_CONFIG_FILE,
+        },
+      };
     },
     renderResult(result, { expanded }, theme) {
       return renderRemoteControlResult(result, expanded, theme);
@@ -2875,10 +2964,13 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       if (/^ssh\s+/i.test(input)) {
         const sshArguments = input.replace(/^ssh\s+/i, "").trim();
         const command = `ssh ${sshArguments}`;
-        try { parseSshCommand(command); }
+        let parsed: ParsedSsh;
+        try { parsed = parseSshCommand(command); }
         catch (error) { ctx.ui.notify((error as Error).message, "error"); return; }
-        saveEndpointConfig(command, {});
-        lastCommand = command;
+        if (!parsed.ephemeral) {
+          saveEndpointConfig(command, {});
+          lastCommand = command;
+        }
         await connectInteractive(command, ctx);
         return;
       }
@@ -3055,7 +3147,7 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       credentialCache.resumeCommands = undefined;
       await Promise.allSettled(commands.map(async (command) => {
         try {
-          await reconnectEndpoint(cacheId(parseSshCommand(command)));
+          await reconnectEndpoint(cacheId(parseSshCommand(command)), command);
         } catch (error) {
           ctx.ui.notify(`SSH automatic login after reload failed (${command}): ${(error as Error).message}`, "error");
         }
@@ -3070,6 +3162,8 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
       credentialCache.resumeCommands = previous.map((state) => state.command);
     } else {
       credentialCache.resumeCommands = undefined;
+      ephemeralPasswords.clear();
+      sessionKnownHosts.clear();
     }
     connections.clear();
     reconnectPromises.clear();
@@ -3081,13 +3175,19 @@ export default function sshRemoteExtension(pi: ExtensionAPI) {
   });
   pi.on("before_agent_start", (event) => {
     const config = loadRemoteConfig();
-    const keys = Object.keys(config.endpoints ?? {});
+    const records = allEndpointRecords(config);
+    const keys = Object.keys(records);
     if (!keys.length) return undefined;
-    // Give the model ground truth for *every* configured endpoint, not only the
-    // live ones: most wrong-endpoint failures come from retyping an address.
+    // Give the model ground truth for *every* configured or live session-only endpoint,
+    // not only saved ones: most wrong-endpoint failures come from retyping an address.
     const known = keys.slice(0, 20).map((key) => {
-      const cwd = connections.get(key)?.cwd ?? config.endpoints?.[key]?.remoteCwd;
-      const flags = [connections.has(key) ? "connected" : "configured", cwd].filter(Boolean).join("; ");
+      const live = connections.get(key);
+      const cwd = live?.cwd ?? config.endpoints?.[key]?.remoteCwd;
+      const flags = [
+        live ? "connected" : "configured",
+        live?.ephemeral && !config.endpoints?.[key] ? "session-only" : undefined,
+        cwd,
+      ].filter(Boolean).join("; ");
       return `\n- ${key}${flags ? ` (${flags})` : ""}`;
     });
     const more = keys.length > known.length ? `\n- ...and ${keys.length - known.length} more` : "";

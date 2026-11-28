@@ -20,11 +20,19 @@ description: >
 
 ## 连接管理 —— 通过 `ssh_remote_control`
 
-连接一个端点:
+连接一个已配置端点:
 ```
 ssh_remote_control  action=connect
-   endpoint/command: "ssh user@host -p 22"
+   endpoint: "<key 或 IP>"
 ```
+
+连接一个新端点或临时跳板机命令（如 `-J` / `ProxyJump`）:
+```
+ssh_remote_control  action=connect
+   command: "ssh -J jump_user@jump_host:port user@host"
+   # 若用户在对话中直接提供了临时密码且无交互弹窗，可附带 password: "<密码>"
+```
+注意:带 `-J` / `-o ProxyJump=...` 的命令会被识别为**单 session 临时连接**（`session-only`），只保留在当前 Pi 会话内存中，**不会**写入 `ssh-remote-config.json`、`ssh-remote-credentials.json` 或 `ssh-remote-known-hosts.json`；严禁擅自拆掉 `-J` 或先查已配置端点后再报错退出。
 
 查看连接池(会返回 connectionCount / connections / configPath / credentialsPath):
 ```
@@ -62,7 +70,7 @@ ssh_remote_control  action=disconnect   endpoint=<key>
 3. **匹配唯一 → 直接连**该端点(见下"端点选择器")。
 4. **匹配不到 / 有歧义 → 向用户确认**,列出已知端点让用户选,不要猜测。
 
-> 只有确认是"从未配置过的新服务器"时,才需要 `ssh-addhost`(若存在)去新增主机;正常情况下都在已知端点里选择。
+> 只有确认是“从未配置过的新服务器”或“临时跳板机命令 (`ssh -J ...`)”时，直接调用 `ssh_remote_control(action="connect", command="ssh ...")` 即可；其中 `-J` 命令会自动作为单 session 临时连接，不写入本地配置与凭据库。
 
 ## 端点选择器支持这些形式(任选其一)
 
@@ -133,7 +141,27 @@ recursive(默认 true);远端路径可用 `/...` 或 `~/...`,相对路径相对�
 - 内置 `read/write/edit/bash` 始终运行在本机；远程操作统一通过 `ssh_remote_*` 工具并传入 `endpoint` 参数从连接池选择目标服务器（未连接的端点会按需自动连接）。
 - 需要密码的端点,密码加密持久化(Windows DPAPI、macOS Keychain、Linux libsecret,无可用密钥环时
   回退到 AES-256-GCM 密钥文件):首次输入后,后续会话自动连接;`ssh_remote_password` 在 Linux/macOS 上同样可用
-- 支持读取 `~/.ssh/config`（`Host`、`HostName`、`User`、`Port`、`IdentityFile`、`IdentitiesOnly`、`IdentityAgent`、`ProxyJump`）、`-i <key>`、`-J <jump>` / `-o ProxyJump=...` 以及默认私钥 `~/.ssh/{id_ed25519,id_ecdsa,id_rsa}` 发现
+- 支持读取 `~/.ssh/config`（`Host`、`HostName`、`User`、`Port`、`IdentityFile`、`IdentitiesOnly`、`IdentityAgent`、`ProxyJump`、`ProxyCommand`）、`-i <key>`、`-J <jump>` / `-o ProxyJump=...` / `-o ProxyCommand=...`、跳板机 `"none"` 无密码认证，以及默认私钥 `~/.ssh/{id_ed25519,id_ecdsa,id_rsa}` 发现
+- **外网跳板机走 HTTP 代理的必备条件（排查同事或新电脑连不上时必看）**：
+  - `ssh` 与本插件默认**不读取**系统代理或 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量；若跳板机不能 TCP 直连，必须在 `~/.ssh/config` 为该跳板机配置 `ProxyCommand` 走 HTTP `CONNECT` 隧道，否则一定会连接超时：
+    - 已安装 Nmap（有 `ncat`）：
+      ```sshconfig
+      Host <跳板机IP>
+          ProxyCommand ncat --proxy <proxy_host>:<proxy_port> %h %p
+          StrictHostKeyChecking accept-new
+          ServerAliveInterval 30
+          ServerAliveCountMax 6
+      ```
+    - 未安装 Nmap 但安装了 Git for Windows（自带 `connect.exe`）：
+      ```sshconfig
+      Host <跳板机IP>
+          ProxyCommand "C:/Program Files/Git/mingw64/bin/connect.exe" -H <proxy_host>:<proxy_port> %h %p
+          StrictHostKeyChecking accept-new
+          ServerAliveInterval 30
+          ServerAliveCountMax 6
+      ```
+  - 若代理返回 `407 Proxy Authentication Required`，说明所选代理节点要求 NTLM/Basic 鉴权（`ncat` 无法自动完成），需改用免鉴权可用的代理端口或本地认证代理。
+  - 跳板机命令中的一次性 token 通常仅数分钟有效，且带 `-J` / `-o ProxyJump=` 的连接默认仅作为**单 session 临时连接**保存在内存中，断开或重启会话后需使用最新 token 重新连接。
 - 远程命令默认 600 秒超时(`ssh-remote-config.json` 可用 `defaultTimeout` / 每端点 `timeout` 覆盖,
   单次调用也可传 `timeout` 参数);输出超大时会折叠,完整输出保存到临时文件
 - exec/batch 默认带 PTY:输出实时流式推给 CLI;执行中按 Esc 会向远端进程组发 SIGINT
